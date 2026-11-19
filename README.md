@@ -20,7 +20,6 @@ python -m gns3_api --help
 | `python -m gns3_api topology validate <拓扑>` | 离线检查拓扑和设备配置文件的引用。 |
 | `python -m gns3_api topology build <拓扑>` | 创建新工程、节点和链路，并下发配置。 |
 | `python -m gns3_api topology configure <拓扑>` | 根据构建状态文件重新配置已有工程。 |
-| `python -m gns3_api topology apply [配置清单]` | 向已有工程下发增量配置。省略路径时使用内置清单。 |
 | `python -m gns3_api project list` | 列出工程及其 `project_id`。 |
 | `python -m gns3_api project stop <项目ID>` | 停止指定工程。 |
 | `python -m gns3_api project delete <项目ID>` | 停止并删除指定工程。传入 `--force` 可请求强制删除。 |
@@ -51,18 +50,6 @@ python -m gns3_api topology configure "path/to/topology.json"
 - `build` 每次创建新工程。传入 `--no-config` 可暂缓下发设备配置。
 - `build_state.json` 默认生成在拓扑文件所在目录。用 `build --state <路径>` 自定义位置后，重新配置时也要通过 `configure --state <路径>` 传入同一文件。
 - `configure` 使用状态文件中的服务端地址和节点映射。
-
-## 下发增量配置
-
-```powershell
-python -m gns3_api topology apply "path/to/configure.json" --dry-run
-python -m gns3_api topology apply "path/to/configure.json"
-```
-
-- `--dry-run` 离线检查配置脚本和节点映射，仍需读取构建状态文件。
-- `--variant <名称>` 选择清单中的配置，省略时使用清单指定的默认项。
-- `--state <路径>` 覆盖清单指定的构建状态文件。
-- 下发进度和失败信息记录在清单所在目录的 `apply_state.json`。
 
 ## 导出项目和模板
 

@@ -5,7 +5,6 @@ import json
 import sys
 from pathlib import Path
 
-from .apply_configs import apply
 from .topology_build import (
     DEFAULT_GNS3_SERVER,
     GNS3APIError,
@@ -57,15 +56,6 @@ def _build_parser() -> argparse.ArgumentParser:
         if action == "build":
             _add_server(command)
             command.add_argument("--no-config", action="store_true", help="跳过设备配置")
-    apply_command = topology_commands.add_parser("apply", help="向已有工程下发增量配置")
-    apply_command.add_argument(
-        "profile", nargs="?", type=Path, default=TOPOLOGIES_DIR / "lab8" / "configure.json",
-        help="配置清单路径，默认使用实验八",
-    )
-    apply_command.add_argument("--variant", help="清单中的配置套题，默认使用清单指定的套题")
-    apply_command.add_argument("--state", type=Path, help="覆盖清单指定的 build_state.json")
-    apply_command.add_argument("--dry-run", action="store_true", help="仅离线检查")
-
     project = groups.add_parser("project", help="列出、停止或删除 GNS3 工程")
     project_commands = project.add_subparsers(dest="action", required=True)
     _add_listing(project_commands.add_parser("list", help="列出工程或导出 JSON"))
@@ -84,10 +74,6 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _run_topology(args: argparse.Namespace) -> None:
-    if args.action == "apply":
-        apply(args.profile, variant=args.variant, state_path=args.state, dry_run=args.dry_run)
-        return
-
     topology = _topology_path(args.topology)
     if args.action == "validate":
         path, _ = load_topology(topology)
