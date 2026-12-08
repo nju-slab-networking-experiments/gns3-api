@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .topology_build import (
     DEFAULT_GNS3_SERVER,
+    DEFAULT_RESOURCE_URL,
     GNS3APIError,
     GNS3Client,
     build_topology,
@@ -56,6 +57,10 @@ def _build_parser() -> argparse.ArgumentParser:
         if action == "build":
             _add_server(command)
             command.add_argument("--no-config", action="store_true", help="跳过设备配置")
+            command.add_argument("--resource-url", default=DEFAULT_RESOURCE_URL, help="课程镜像 HTTP(S) 根地址")
+            command.add_argument("--cache-dir", type=Path, help="本地课程镜像缓存目录")
+            command.add_argument("--ssh", help="加载 Docker 镜像所用的 SSH 地址或别名")
+            command.add_argument("--ssh-config", type=Path, help="可选 OpenSSH 配置文件")
     project = groups.add_parser("project", help="列出、停止或删除 GNS3 工程")
     project_commands = project.add_subparsers(dest="action", required=True)
     _add_listing(project_commands.add_parser("list", help="列出工程或导出 JSON"))
@@ -82,6 +87,8 @@ def _run_topology(args: argparse.Namespace) -> None:
         build_topology(
             topology, server=args.server, state_path=args.state,
             apply_config=not args.no_config,
+            resource_url=args.resource_url, cache_dir=args.cache_dir,
+            ssh=args.ssh, ssh_config=args.ssh_config,
         )
     else:
         configure_existing(topology, state_path=args.state)
