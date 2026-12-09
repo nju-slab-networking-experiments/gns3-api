@@ -1,4 +1,4 @@
-# gns3-api 操作手册
+# topology-builder 操作手册
 
 在仓库根目录运行 `python -m gns3_api <资源> <动作>`。使用 `python -m gns3_api --help` 查看资源列表，或在子命令后加 `--help` 查看参数。
 
