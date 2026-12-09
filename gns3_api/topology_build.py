@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
+import subprocess
+import tarfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import requests
+from .course_resources import prepare_resources
 from .utils import config_raw, config_router, config_vpcs_commands
 
 DEFAULT_GNS3_SERVER = "http://127.0.0.1:3080/v2"
+DEFAULT_RESOURCE_URL = "http://172.29.7.84:11909"
 SUPPORTED_CONFIG_DRIVERS = {"docker_start", "ios", "vpcs", "raw"}
 STOPPABLE_NODE_TYPES = {
     "docker",
@@ -360,7 +366,10 @@ def _resolve_templates(
         by_name.setdefault(template.get("name", ""), []).append(template)
 
     resolved: dict[str, dict[str, Any]] = {}
+    used = {node["template"] for node in topology["nodes"]}
     for alias, spec in topology["templates"].items():
+        if alias not in used:
+            continue
         template = None
         if spec.get("template_id"):
             template = by_id.get(spec["template_id"])
@@ -478,6 +487,8 @@ def configure_nodes(
         if console is None:
             raise TopologyError(f"节点 {name} 没有可用的 console 端口")
         host = runtime.get("console_host") or "127.0.0.1"
+        if host in {"0.0.0.0", "::", "[::]"} and client is not None:
+            host = urlsplit(client.server).hostname or host
         config = node_spec["config"]
         commands = _read_commands(config, topology_dir)
         driver = config["driver"]
@@ -528,6 +539,10 @@ def build_topology(
     server: str = DEFAULT_GNS3_SERVER,
     state_path: str | Path | None = None,
     apply_config: bool = True,
+    resource_url: str | None = None,
+    cache_dir: Path | None = None,
+    ssh: str | None = None,
+    ssh_config: Path | None = None,
 ) -> dict[str, Any]:
     topology_file, topology = load_topology(topology_path)
     topology_dir = topology_file.parent
@@ -536,6 +551,14 @@ def build_topology(
         if state_path is not None
         else topology_dir / "build_state.json"
     )
+    if resource_url is not None:
+        if cache_dir is None:
+            cache_root = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME")
+            cache_dir = (Path(cache_root) if cache_root else Path.home() / ".cache") / "GNS3Course" / "cache"
+        try:
+            prepare_resources(topology, server, resource_url, cache_dir, ssh, ssh_config)
+        except (ValueError, OSError, requests.RequestException, subprocess.SubprocessError, tarfile.TarError) as exc:
+            raise TopologyError(f"实验镜像准备失败: {exc}") from exc
     client = GNS3Client(server)
 
     resolved_templates = _resolve_templates(topology, client.list_templates())
