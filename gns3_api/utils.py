@@ -15,6 +15,11 @@ IOS_USER_PROMPT = re.compile(rb"(?m)^[^\r\n()]+>\s*$")
 IOS_PRIVILEGED_PROMPT = re.compile(rb"(?m)^[^\r\n()]+#\s*$")
 IOS_CONFIG_PROMPT = re.compile(rb"(?m)^[^\r\n]+\(config[^)]*\)#\s*$")
 IOS_DESTINATION_PROMPT = re.compile(rb"Destination filename \[[^]]+\]\?")
+IOS_SAVE_ACK = re.compile(rb"(?im)^[ \t]*(?:\[OK\][ \t\r]*$|\d+ bytes copied\b)")
+IOS_SAVE_ERROR = re.compile(
+    rb"(?im)^[ \t]*(?:%[ \t]*(?:Error|Invalid|Incomplete|Ambiguous|Authorization|Configuration failed)\b"
+    rb"|\[FAILED\])"
+)
 IOS_ERROR_PATTERNS = (
     "% Invalid input",
     "% Incomplete command",
@@ -304,6 +309,9 @@ def router_initialize(
                 tn.write(b"yes\r\n")
                 time.sleep(0.5)
             else:
+                if not output:
+                    # A return sent early during boot can be discarded before IOS opens the console.
+                    tn.write(b"\r\n")
                 time.sleep(0.5)
         except Exception as e:
             print(f"[DEBUG] Attempt {attempt}: exception: {e}")
@@ -357,25 +365,22 @@ def _send_ios_command(tn, command, prompt, timeout=ROUTER_COMMAND_TIMEOUT):
 def _save_ios_config(tn):
     command = "copy running-config startup-config"
     tn.write(command.encode() + b"\r\n")
-    index, _, output = tn.expect(
-        [IOS_DESTINATION_PROMPT, IOS_PRIVILEGED_PROMPT],
-        timeout=ROUTER_SAVE_TIMEOUT,
-    )
-    if index < 0:
-        raise RouterConfigError("等待 startup-config 文件名确认时超时")
-
-    transcript = output
+    # Startup may leave earlier prompts in the console buffer. Wait for a save
+    # acknowledgement so stopping the VM cannot interrupt filename confirmation.
+    patterns = [IOS_DESTINATION_PROMPT, IOS_SAVE_ACK, IOS_SAVE_ERROR]
+    index, _, transcript = tn.expect(patterns, timeout=ROUTER_SAVE_TIMEOUT)
     if index == 0:
         tn.write(b"\r\n")
-        index, _, output = tn.expect(
-            [IOS_PRIVILEGED_PROMPT],
-            timeout=ROUTER_SAVE_TIMEOUT,
-        )
+        index, _, output = tn.expect(patterns, timeout=ROUTER_SAVE_TIMEOUT)
         transcript += output
-        if index < 0:
-            raise RouterConfigError("等待 IOS 保存 startup-config 完成时超时")
-
     _raise_for_ios_errors(transcript, command)
+    if index != 1:
+        detail = _decode_console_output(transcript).strip()
+        raise RouterConfigError(f"未收到 IOS 保存 startup-config 的成功确认: {detail}")
+    index, _, output = tn.expect([IOS_PRIVILEGED_PROMPT], timeout=ROUTER_SAVE_TIMEOUT)
+    _raise_for_ios_errors(output, command)
+    if index < 0:
+        raise RouterConfigError("IOS 确认保存 startup-config 后未返回特权模式提示符")
 
 
 def _connect_router_console(host, port, timeout=ROUTER_INITIALIZATION_TIMEOUT):
