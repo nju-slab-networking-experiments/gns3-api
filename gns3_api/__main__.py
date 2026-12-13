@@ -3,6 +3,7 @@
 import argparse
 import json
 import sys
+import subprocess
 from pathlib import Path
 
 from .topology_build import (
@@ -47,7 +48,7 @@ def _build_parser() -> argparse.ArgumentParser:
     topology_commands = topology.add_subparsers(dest="action", required=True)
     for action, help_text in (
         ("validate", "离线校验拓扑和配置文件"),
-        ("build", "创建并配置新工程"),
+        ("build", "打开已有工程，缺少时创建并配置"),
         ("configure", "重新配置已有工程"),
     ):
         command = topology_commands.add_parser(action, help=help_text)
@@ -56,7 +57,12 @@ def _build_parser() -> argparse.ArgumentParser:
             command.add_argument("--state", type=Path, help="覆盖 build_state.json 路径")
         if action == "build":
             _add_server(command)
+            command.set_defaults(server=None)
+            command.add_argument("--hypervisor", choices=("vmware", "virtualbox"), help="使用指定平台的课程 VM")
+            command.add_argument("--ova", type=Path, help="本地课程版 GNS3 VM 2.2.54 OVA 文件")
             command.add_argument("--no-config", action="store_true", help="跳过设备配置")
+            command.add_argument("--open-desktop", action="store_true", help="构建后用 Windows Desktop 打开工程")
+            command.add_argument("--no-browser", action="store_true", help=argparse.SUPPRESS)
             command.add_argument("--resource-url", default=DEFAULT_RESOURCE_URL, help="课程镜像 HTTP(S) 根地址")
             command.add_argument("--cache-dir", type=Path, help="本地课程镜像缓存目录")
             command.add_argument("--ssh", help="加载 Docker 镜像所用的 SSH 地址或别名")
@@ -84,12 +90,23 @@ def _run_topology(args: argparse.Namespace) -> None:
         path, _ = load_topology(topology)
         print(f"[OK] 拓扑定义校验通过: {path}")
     elif args.action == "build":
-        build_topology(
+        if args.open_desktop and (args.server or sys.platform != "win32"):
+            raise ValueError("--open-desktop 仅支持 Windows 默认 Desktop 控制器")
+        state = build_topology(
             topology, server=args.server, state_path=args.state,
             apply_config=not args.no_config,
             resource_url=args.resource_url, cache_dir=args.cache_dir,
+            hypervisor=args.hypervisor, ova=args.ova,
             ssh=args.ssh, ssh_config=args.ssh_config,
         )
+        if "desktop_file" in state:
+            print(f"[Desktop] 工程文件: {state['desktop_file']}")
+            if args.open_desktop:
+                from .desktop import open_project
+                try:
+                    open_project(state["desktop_file"])
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    print(f"[WARN] 请手动打开上述工程文件: {exc}")
     else:
         configure_existing(topology, state_path=args.state)
 

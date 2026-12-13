@@ -1,0 +1,2 @@
+requests>=2.31,<3
+standard-telnetlib==3.13.0 ; python_version >= "3.13"

@@ -7,6 +7,8 @@ import os
 import shlex
 import subprocess
 import tarfile
+import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -14,9 +16,10 @@ from urllib.parse import urlsplit
 
 import requests
 from .course_resources import prepare_resources
-from .utils import config_raw, config_router, config_vpcs_commands
+from .vm_bootstrap import DEFAULT_SERVER, controller_session, select_server
+from .utils import ConsoleDisconnected, config_raw, config_router, config_vpcs_commands
 
-DEFAULT_GNS3_SERVER = "http://127.0.0.1:3080/v2"
+DEFAULT_GNS3_SERVER = DEFAULT_SERVER
 DEFAULT_RESOURCE_URL = "http://172.29.7.84:11909"
 SUPPORTED_CONFIG_DRIVERS = {"docker_start", "ios", "vpcs", "raw"}
 STOPPABLE_NODE_TYPES = {
@@ -224,7 +227,7 @@ class GNS3Client:
         timeout: int = 30,
     ) -> None:
         self.server = server.rstrip("/")
-        self.session = session or requests.Session()
+        self.session = session or controller_session(server)
         self.timeout = timeout
 
     def _request(
@@ -259,6 +262,15 @@ class GNS3Client:
 
     def get_project(self, project_id: str) -> dict[str, Any]:
         return self._request("GET", f"/projects/{project_id}", expected=(200,)).json()
+
+    def open_project(self, project_id: str) -> None:
+        self._request("POST", f"/projects/{project_id}/open", expected=(200, 201, 204))
+
+    def list_nodes(self, project_id: str) -> list[dict[str, Any]]:
+        return self._request("GET", f"/projects/{project_id}/nodes", expected=(200,)).json()
+
+    def list_links(self, project_id: str) -> list[dict[str, Any]]:
+        return self._request("GET", f"/projects/{project_id}/links", expected=(200,)).json()
 
     def create_project(self, name: str) -> dict[str, Any]:
         return self._request(
@@ -499,7 +511,26 @@ def configure_nodes(
             runtime["status"] = "started"
             print(f"  [OK] 已启动待配置节点: {name}")
         if driver == "ios":
-            config_router(console, commands, host=host)
+            try:
+                config_router(console, commands, host=host)
+            except ConsoleDisconnected:
+                if client is None or runtime.get("node_type") != "qemu":
+                    raise
+                # QEMU can exit after a successful KVM probe but before the IOS prompt.
+                from .import_local_images import tcg_options, TCG_OPTION
+                for _ in range(5):
+                    time.sleep(1)
+                    node = next(n for n in client.list_nodes(project_id) if n["node_id"] == runtime["node_id"])
+                    if node["status"] == "stopped":
+                        break
+                options = node["properties"].get("options") or ""
+                if (node["status"] != "stopped" or "-enable-kvm" not in (node.get("command_line") or "").split()
+                        or TCG_OPTION in options):
+                    raise
+                print(f"[qemu] {name} 在 KVM 启动期间退出，仅对该节点重试 TCG", flush=True)
+                client.update_node_properties(project_id, runtime["node_id"], {"options": tcg_options(options)})
+                client.start_node(project_id, runtime["node_id"])
+                config_router(console, commands, host=host)
             if client is not None:
                 client.stop_node(project_id, runtime["node_id"])
                 runtime["status"] = "stopped"
@@ -533,10 +564,66 @@ def stop_nodes(
     return stopped, always_running
 
 
+def _reuse_project(client, topology, topology_file, runtime_path, server):
+    name = topology["project"]["name"]
+    saved = {}
+    if runtime_path.is_file():
+        saved = _require_mapping(json.loads(runtime_path.read_text(encoding="utf-8")), "build_state")
+        if saved.get("project_name") != name:
+            saved = {}
+
+    projects = client.list_projects()
+    project = next((row for row in projects if row["project_id"] == saved.get("project_id")), None)
+    if project is None:
+        matches = [row for row in projects if row["name"] == name]
+        if not matches:
+            return None
+        if len(matches) > 1:
+            raise TopologyError(f"存在多个同名工程 {name}，请指定对应的 --state 文件")
+        project = matches[0]
+        saved = {}
+
+    project_id = project["project_id"]
+    if project["status"] == "closed":
+        client.open_project(project_id)
+    elif project["status"] != "opened":
+        raise TopologyError(f"工程 {name} 当前状态为 {project['status']}，请稍后重试")
+
+    nodes = client.list_nodes(project_id)
+    links = client.list_links(project_id)
+    if not saved:
+        # A name alone can refer to a different project. Allow student additions.
+        names = {node["node_id"]: node["name"] for node in nodes}
+        expected_nodes = {node["name"] for node in topology["nodes"]}
+        expected_links = {
+            frozenset((end["node"], end["adapter"], end["port"]) for end in link["endpoints"])
+            for link in topology["links"]
+        }
+        actual_links = {
+            frozenset((names[end["node_id"]], end["adapter_number"], end["port_number"])
+                      for end in link["nodes"])
+            for link in links
+        }
+        if not expected_nodes.issubset(names.values()) or not expected_links.issubset(actual_links):
+            raise TopologyError(f"同名工程 {name} 的节点或链路与拓扑不符，请核对工程和 --state 文件")
+        saved = {"schema_version": 1, "topology_file": topology_file.name,
+                 "project_id": project_id, "project_name": name, "configured": None}
+
+    saved.update(server=server, nodes={node["name"]: _runtime_node(node) for node in nodes},
+                 link_ids=[link["link_id"] for link in links])
+    _write_state(runtime_path, saved)
+    print(f"[OK] 已打开已有工程: {project['name']} ({project_id})，保留当前设备配置")
+    if saved.get("configuration_error"):
+        print(f"[WARN] 上次配置未完成: {saved['configuration_error']}。可用 topology configure 显式重试。")
+    return saved
+
+
 def build_topology(
     topology_path: str | Path,
     *,
-    server: str = DEFAULT_GNS3_SERVER,
+    server: str | None = None,
+    hypervisor: str | None = None,
+    ova: Path | None = None,
     state_path: str | Path | None = None,
     apply_config: bool = True,
     resource_url: str | None = None,
@@ -545,12 +632,31 @@ def build_topology(
     ssh_config: Path | None = None,
 ) -> dict[str, Any]:
     topology_file, topology = load_topology(topology_path)
+    desktop = server is None and sys.platform == "win32"
+    if resource_url is None and (hypervisor or ova):
+        resource_url = DEFAULT_RESOURCE_URL
+    with select_server(topology, server, hypervisor, ova) as target:
+        client = GNS3Client(target)
+        state = _build_project(client, target, topology_file, topology, state_path, apply_config,
+                               resource_url, cache_dir, ssh, ssh_config)
+        if desktop:
+            from .desktop import project_file
+            project = client.get_project(state["project_id"])
+            state["desktop_file"] = str(project_file(project))
+        return state
+
+
+def _build_project(client, server, topology_file, topology, state_path, apply_config,
+                   resource_url, cache_dir, ssh, ssh_config):
     topology_dir = topology_file.parent
     runtime_path = (
         Path(state_path).resolve()
         if state_path is not None
         else topology_dir / "build_state.json"
     )
+    existing = _reuse_project(client, topology, topology_file, runtime_path, server)
+    if existing is not None:
+        return existing
     if resource_url is not None:
         if cache_dir is None:
             cache_root = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME")
@@ -559,8 +665,6 @@ def build_topology(
             prepare_resources(topology, server, resource_url, cache_dir, ssh, ssh_config)
         except (ValueError, OSError, requests.RequestException, subprocess.SubprocessError, tarfile.TarError) as exc:
             raise TopologyError(f"实验镜像准备失败: {exc}") from exc
-    client = GNS3Client(server)
-
     resolved_templates = _resolve_templates(topology, client.list_templates())
     project = client.create_project(topology["project"]["name"])
     project_id = project["project_id"]

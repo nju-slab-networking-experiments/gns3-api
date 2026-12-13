@@ -1,15 +1,43 @@
 # gns3-api 操作手册
 
+## 使用自带 Python 的课程包
+
+按操作系统和 CPU 架构选择压缩包，完整解压到可写目录后进入该目录。包内已包含 Python 3.13.18 和运行依赖。Windows x64 在 PowerShell 中运行：
+
+```powershell
+.\start.ps1 lab1-start
+```
+
+Ubuntu 或 macOS 在终端运行：
+
+```sh
+./start.sh lab1-start
+```
+
+Windows 默认使用 GNS3 Desktop 2.2 当前用户的默认配置。直接运行 `.\start.ps1 lab1-start` 会构建或复用工程并打印本地 `.gns3` 路径。可在 Desktop 的 File → Open Project 中选择该文件。需要构建完成后启动 Desktop 时使用以下命令：
+
+```powershell
+.\start.ps1 lab1-start --open-desktop
+```
+
+已有 Desktop 窗口时请在原窗口手动打开，避免多开。若控制器已运行，脚本将保留它。否则脚本临时启动 Desktop 自带的本地服务并在构建后请求正常退出，关联 VM 会遵循 Desktop 的退出设置。脚本只在工程文件 ID 与控制器返回值一致时报告本地路径。
+
+启动脚本也接受完整子命令，例如 `.\start.ps1 topology validate lab1-start`。首次准备 Docker 镜像需要系统 OpenSSH 客户端。打包版默认将 SSH 密钥和主机信任记录放在 Windows 的 `%LOCALAPPDATA%\GNS3Course\ssh` 或 Unix 的 `${XDG_DATA_HOME:-$HOME/.local/share}/GNS3Course/ssh` 下。显式传入 `--ssh` 或 `--ssh-config` 时使用自选的 SSH 连接设置。
+
+运行时包只包含工具和 Lab1 初始态拓扑。Windows x64 可以使用下文的本地 VM 创建流程。Ubuntu 和 macOS 需要可访问的 GNS3 控制器及匹配的计算节点，可通过 `--server http://<控制器地址>/v2` 指定。课程 OVA 和 Docker 镜像目前使用 x86-64 架构。
+
+## 从源码运行
+
 在仓库根目录运行 `python -m gns3_api <资源> <动作>`。使用 `python -m gns3_api --help` 查看资源列表，或在子命令后加 `--help` 查看参数。
 
 ## 环境准备
 
-使用 Python 3.10–3.12。启动 GNS3 Desktop 和配套的 GNS3 VM，确认目标计算节点已连接，且本机可以访问设备的 Telnet 控制台。Windows 首次导入 Docker 镜像还需要 OpenSSH 客户端。
+使用 Python 3.10–3.13。依赖清单在 Python 3.13 上额外安装兼容的 `standard-telnetlib`。启动 GNS3 Desktop 和配套的 GNS3 VM，确认目标计算节点已连接，且本机可以访问设备的 Telnet 控制台。Windows 首次导入 Docker 镜像还需要 OpenSSH 客户端。
 
 ```powershell
-py -3.12 -m venv .venv
+py -3.13 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install requests
+python -m pip install -r requirements.txt
 python -m gns3_api --help
 ```
 
@@ -18,7 +46,7 @@ python -m gns3_api --help
 | 命令 | 用途 |
 | --- | --- |
 | `python -m gns3_api topology validate <拓扑>` | 离线检查拓扑和设备配置文件的引用。 |
-| `python -m gns3_api topology build <拓扑>` | 创建新工程、节点和链路，并下发配置。 |
+| `python -m gns3_api topology build <拓扑>` | 打开已有工程，缺少时创建节点和链路并下发配置。 |
 | `python -m gns3_api topology configure <拓扑>` | 根据构建状态文件重新配置已有工程。 |
 | `python -m gns3_api project list` | 列出工程及其 `project_id`。 |
 | `python -m gns3_api project stop <项目ID>` | 停止指定工程。 |
@@ -26,6 +54,24 @@ python -m gns3_api --help
 | `python -m gns3_api template list` | 列出模板及其 `template_id`。 |
 
 `topology build` 以及 `project`、`template` 下的命令支持 `--server`。默认地址为 `http://127.0.0.1:3080/v2`，自定义地址也应包含 `/v2`。
+
+## Windows 本地创建课程 VM
+
+Windows x86-64 上可以直接使用已安装的 VMware Workstation（首次导入需要 OVF Tool）或 VirtualBox。需要可用的 Host-only 网络和 DHCP。使用本机课程版 GNS3 2.2.54 OVA 时，在仓库根目录运行：
+
+```powershell
+python -m gns3_api topology build lab1-start --ova "D:\course\GNS3 VM.ova"
+```
+
+首次导入会校验课程 OVA 的 SHA-256。也可以把同一份文件放在 `%LOCALAPPDATA%\GNS3Course\GNS3 VM.ova`，直接运行 `python -m gns3_api topology build lab1-start`。OVA 由本地文件提供，设备镜像仍按下文的 VM、缓存、资源服务顺序准备。
+
+- 请先安装 GNS3 Desktop 2.2。Windows 自动接入读取 `%APPDATA%\GNS3\2.2\gns3_server.ini` 的本地 HTTP 端口。已启用的 GNS3 VM 由 Desktop 管理，脚本等待计算节点 `vm` 连接，不覆盖已有关联。连接失败时检查 Desktop 的 VM 设置。
+- 尚未关联时，先复用脚本管理的课程 VM，否则依次尝试 VMware 和 VirtualBox。脚本通过本地控制器登记 VM，工程留在 Desktop 的项目目录。可用 `--hypervisor vmware` 或 `--hypervisor virtualbox` 指定平台，`--ova` 只在需要导入时使用。
+- 显式 `--server` 直接使用指定控制器，跳过本地服务启动和 VM 关联，与 `--ova`、`--hypervisor`、`--open-desktop` 互斥。只有使用 Desktop 所连接的控制器，工程才会出现在其中。拓扑中的计算节点 ID 必须与目标控制器一致。
+- 新 VM 名称为 `NJU-Network-Lab`，虚拟磁盘和登记信息位于 `%LOCALAPPDATA%\GNS3Course\vms`。先预留至少 8 GiB 磁盘空间。导入时按可用资源分配至多 4 个 vCPU 和 3–6 GiB 内存。网卡 1 用于 Host-only 管理，网卡 2 使用 NAT。遇到驱动、宿主权限或 BIOS 问题，请按报错检查环境后重跑。
+- 对脚本导入的 VirtualBox 课程 VM，脚本会把已验证的 Host-only DHCP 地址写入该 VM 的地址属性，供 Desktop 发现。若网络发生变化后 Desktop 无法连接，请退出 Desktop 后重新执行构建命令刷新地址。
+- 首次导入课程 VM 时优先启用嵌套虚拟化，识别到明确的嵌套兼容性错误时关闭该选项后重试一次。VM 运行中保持其电源与虚拟化设置。需要 QEMU 时，脚本根据实际启动命令选择 KVM 或 TCG；若 KVM 恢复，会重新探测并更新受管模板。如果 IOSv 在初始化期间断开控制台且使用 KVM 的节点已退出，脚本只对该节点重试一次 TCG。复用已有工程时保留其节点参数。
+- 对新实验重复使用同一 VM 时可以省略 `--ova`。已建工程的再次配置请使用 `topology configure` 和原状态文件。
 
 ## 拓扑目录结构
 
@@ -47,7 +93,7 @@ python -m gns3_api topology build "path/to/topology.json"
 python -m gns3_api topology configure "path/to/topology.json"
 ```
 
-- `build` 每次创建新工程。传入 `--no-config` 可暂缓下发设备配置。
+- `build` 优先按状态文件中的工程 ID 打开已有工程，直接保留学生配置。找不到关联时，按唯一同名工程核对原拓扑的节点和链路，匹配后恢复本地关联。只有不存在对应工程时才准备镜像并新建。新建时可传入 `--no-config` 暂缓下发配置。
 - `build_state.json` 默认生成在拓扑文件所在目录。用 `build --state <路径>` 自定义位置后，重新配置时也要通过 `configure --state <路径>` 传入同一文件。
 - `configure` 使用状态文件中的服务端地址和节点映射。
 
@@ -62,7 +108,7 @@ python -m gns3_api topology build lab1-start
 
 构建器先检查目标 VM 已安装的模板和镜像，再从本机缓存或校园网资源服务补齐缺失镜像。默认资源地址为 `http://172.29.7.84:11909`，可用 `--resource-url` 替换。Windows 默认缓存为 `%LOCALAPPDATA%\GNS3Course\cache`，可用 `--cache-dir` 改到其他位置。
 
-缺少 Docker 镜像且需要配置 SSH 时，交互式 Windows 构建会引导核对 VM 指纹并安装公钥。官方 GNS3 VM 默认账号和密码都是 `gns3`。若已修改密码，请使用修改后的密码。高级连接可通过 `--ssh` 或 `--ssh-config` 指定。需要单独初始化时，可运行 `.\gns3_api\initialize_vm_ssh.ps1`。
+缺少 Docker 镜像且需要配置 SSH 时，交互式构建会引导核对 VM 指纹并安装公钥。官方 GNS3 VM 默认账号和密码都是 `gns3`。若已修改密码，请使用修改后的密码。高级连接可通过 `--ssh` 或 `--ssh-config` 指定。Windows 单独初始化时可运行 `.\gns3_api\initialize_vm_ssh.ps1`。
 
 `gns3_api/course_templates.json` 保存课程模板的可移植定义，例如模板类型、Docker 标签、QEMU 磁盘名和网卡参数。构建器只检查本次拓扑实际引用的模板。同一设备镜像可在多个阶段复用，其他阶段的镜像按其拓扑引用需要时才准备。资源服务开放一个阶段时，应发布该阶段依赖的镜像；当前提供的拓扑样例是 Lab1 初始态。
 
@@ -74,3 +120,7 @@ python -m gns3_api topology build lab1-start
 python -m gns3_api project list --output local_projects.json
 python -m gns3_api template list --output local_templates.json
 ```
+
+## 制作课程发布包
+
+维护者在已安装 requests 的开发环境中执行 `python tools/package_runtime.py`，将从 Astral 的 python-build-standalone 和 PyPI 下载固定版本、校验 SHA-256 并输出到 `dist/`。可通过 `--target windows-x64` 只生成一个平台，或指定 `--inputs <依赖目录> --offline` 使用本地输入重建。学生运行时直接使用随包提供的解释器和依赖。

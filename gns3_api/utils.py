@@ -266,9 +266,7 @@ def router_initialize(
     poll_timeout=ROUTER_CONSOLE_POLL_TIMEOUT,
 ):
     deadline = time.monotonic() + timeout
-    attempt = 0
     while time.monotonic() < deadline:
-        attempt += 1
         try:
             remaining = deadline - time.monotonic()
             idx, matched, output = tn.expect([
@@ -313,10 +311,13 @@ def router_initialize(
                     # A return sent early during boot can be discarded before IOS opens the console.
                     tn.write(b"\r\n")
                 time.sleep(0.5)
-        except Exception as e:
-            print(f"[DEBUG] Attempt {attempt}: exception: {e}")
-            time.sleep(0.5)
+        except (EOFError, ConnectionError) as exc:
+            raise ConsoleDisconnected("IOS 初始化时控制台已断开") from exc
     return False
+
+class ConsoleDisconnected(RouterConfigError):
+    """No configuration has been sent yet."""
+
 
 def config_raw(port, commands, host=GNS_VM, line_ending="\n"):
     tn = telnetlib.Telnet(host, port)
@@ -401,7 +402,6 @@ def config_router(port, commands, host=GNS_VM, *, save=True):
     tn = _connect_router_console(host, port)
     time.sleep(1)
     try:
-        tn.write(b"\r\n")
         if not router_initialize(tn):
             raise RouterConfigError("等待 IOS 特权模式提示符超时，未下发配置")
 

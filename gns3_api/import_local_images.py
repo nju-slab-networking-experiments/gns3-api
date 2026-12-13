@@ -4,6 +4,7 @@ import argparse
 import getpass
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -14,6 +15,8 @@ from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
 import requests
+
+from .vm_bootstrap import controller_session
 
 ROOT = Path(__file__).resolve().parent
 TOPOLOGY_ROOT = ROOT.parent / "topologies"
@@ -245,11 +248,25 @@ def ssh_command(args, compute):
     target = args.ssh or f"gns3@{host}"
     if not re.fullmatch(r"[\w@.:%\[\]-]+", target) or target.startswith("-"):
         raise ValueError("SSH 目标格式无效")
-    options = ["-F", str(args.ssh_config)] if args.ssh_config else []
+    config = args.ssh_config
+    course_ssh = os.environ.get("GNS3_COURSE_SSH_DIR")
+    if course_ssh and not config and not args.ssh:
+        directory = Path(course_ssh).resolve()
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        config = directory / "config"
+        if not config.exists():
+            with config.open("x", encoding="utf-8") as stream:
+                stream.write(
+                    "Host *\n    IdentitiesOnly yes\n"
+                    f'    IdentityFile "{directory.as_posix()}/id_ed25519"\n'
+                    f'    UserKnownHostsFile "{directory.as_posix()}/known_hosts"\n'
+                    "    GlobalKnownHostsFile none\n"
+                )
+    options = ["-F", str(config)] if config else []
     return ["ssh", *options, "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", target]
 
 
-def _ssh_initializer_command(command):
+def _ssh_identity(command):
     settings = subprocess.run([*command[:-1], "-G", command[-1]], check=True,
                               capture_output=True, text=True, errors="replace", timeout=15)
     fields = [line.split(maxsplit=1) for line in settings.stdout.splitlines()]
@@ -257,12 +274,17 @@ def _ssh_initializer_command(command):
     keys = [Path(parts[1]).expanduser() for parts in fields if len(parts) == 2
             and parts[0] == "identityfile" and parts[1] != "none" and "%" not in parts[1]]
     if not user or not keys:
-        raise ValueError("无法从 OpenSSH 配置确定要初始化的账号和私钥，请手动运行 initialize_vm_ssh.ps1")
+        raise ValueError("无法确定 SSH 账号和私钥，请检查 OpenSSH 的 User 和 IdentityFile")
     key = next((key for key in keys if key.is_file()),
                next((key for key in keys if key.name == "id_ed25519"), keys[0]))
+    return user, key.resolve()
+
+
+def _ssh_initializer_command(command):
+    user, key = _ssh_identity(command)
     host = command[-1].rsplit("@", 1)[-1]
     initializer = ["powershell.exe", "-NoProfile", "-File", str(ROOT / "initialize_vm_ssh.ps1"),
-                   "-VmHost", host, "-User", user, "-KeyPath", str(key.resolve())]
+                   "-VmHost", host, "-User", user, "-KeyPath", str(key)]
     if "-F" in command[:-1]:
         initializer.extend(["-SshConfig", command[command.index("-F") + 1]])
     return initializer
@@ -284,13 +306,16 @@ def ensure_docker_ssh(command):
     )
     if not recoverable or "REMOTE HOST IDENTIFICATION HAS CHANGED" in detail or "POSSIBLE DNS SPOOFING" in detail:
         raise ValueError(f"SSH / Docker 预检失败 ({command[-1]}): {detail}")
-    if sys.platform != "win32" or not sys.stdin.isatty():
+    if not sys.stdin.isatty():
         raise ValueError(f"SSH 需要首次初始化 ({command[-1]}): {detail}。"
-                         "请从 Windows 交互式 PowerShell 重试 build，或先运行 initialize_vm_ssh.ps1")
+                         "请在交互式终端重新运行 build。")
 
     print(f"[ssh] {command[-1]} 需要初始化。请按提示核对主机指纹并登录。", flush=True)
     try:
-        initialized = subprocess.run(_ssh_initializer_command(command), check=False)
+        if sys.platform == "win32":
+            initialized = subprocess.run(_ssh_initializer_command(command), check=False)
+        else:
+            initialized = _initialize_posix_ssh(command)
     except KeyboardInterrupt:
         raise ValueError("用户已取消 SSH 初始化") from None
     if initialized.returncode:
@@ -300,6 +325,37 @@ def ensure_docker_ssh(command):
     if result.returncode:
         raise ValueError(f"SSH 初始化后预检仍未通过 ({command[-1]}): {result.stderr.strip()}")
     print(f"[ssh] {command[-1]} 已验证，继续准备课程镜像。", flush=True)
+
+
+def _initialize_posix_ssh(command):
+    """Install a public key via interactive system OpenSSH on Linux and macOS."""
+    import shlex
+
+    user, key = _ssh_identity(command)
+    public_key = Path(str(key) + ".pub")
+    if not key.exists():
+        if public_key.exists():
+            raise ValueError(f"缺少与 {public_key} 配套的私钥")
+        key.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        subprocess.run(["ssh-keygen", "-t", "ed25519", "-f", str(key), "-C", "gns3-course"], check=True)
+    if public_key.exists():
+        public = public_key.read_text(encoding="utf-8").strip()
+    else:
+        public = subprocess.check_output(["ssh-keygen", "-y", "-f", str(key)], text=True).strip()
+    fields = public.split()
+    if len(fields) < 2 or not re.fullmatch(r"[A-Za-z0-9+/]+=*", fields[1]):
+        raise ValueError("无效的 SSH 公钥")
+    entry = shlex.quote(" ".join(fields[:2]))
+    install_key = (
+        "umask 077 && mkdir -p ~/.ssh && chmod 700 ~/.ssh && "
+        "touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && "
+        f"(grep -Fq -- {entry} ~/.ssh/authorized_keys || printf '%s\\n' {entry} >> ~/.ssh/authorized_keys)"
+    )
+    if user == "gns3":
+        print("请输入 VM 账号密码。官方 GNS3 VM 的默认账号和密码都是 gns3。", flush=True)
+    interactive = ["BatchMode=no" if arg == "BatchMode=yes" else arg for arg in command]
+    return subprocess.run([*interactive[:-1], "-o", "StrictHostKeyChecking=ask",
+                           interactive[-1], install_key], check=False)
 
 
 def docker_ids(ssh, api, required):
@@ -317,7 +373,7 @@ class LocalImportController:
     def __init__(self, server, compute_id, user):
         self.server = server.rstrip("/")
         self.compute_id = compute_id
-        self.session = requests.Session()
+        self.session = controller_session(server)
         if user:
             self.session.auth = (user, getpass.getpass("GNS3 API password: "))
 
@@ -402,7 +458,7 @@ def install(api, ssh, specs, files, archives, builtins, *, reuse_ready=False):
     probe = []
     for spec in qemu:
         existing = by_name.get(spec["name"])
-        if reuse_ready and existing and (kvm or existing["options"] == tcg_options(spec["options"])):
+        if reuse_ready and existing and not kvm and existing["options"] == tcg_options(spec["options"]):
             spec["options"] = existing["options"]
         else:
             probe.append(spec)
