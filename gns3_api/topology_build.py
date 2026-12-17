@@ -1,4 +1,4 @@
-"""Build and configure a GNS3 project from a declarative topology file."""
+"""Import portable GNS3 projects or build them from declarative topology files."""
 
 from __future__ import annotations
 
@@ -7,14 +7,18 @@ import os
 import shlex
 import subprocess
 import tarfile
+import zipfile
+import zlib
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 from urllib.parse import urlsplit
+from uuid import UUID, uuid4
 
 import requests
 from .course_resources import prepare_resources
-from .utils import config_raw, config_router, config_vpcs_commands
+from .utils import config_raw, config_router
 
 DEFAULT_GNS3_SERVER = "http://127.0.0.1:3080/v2"
 DEFAULT_RESOURCE_URL = "http://172.29.7.84:11909"
@@ -38,6 +42,11 @@ class TopologyError(ValueError):
 class GNS3APIError(RuntimeError):
     """Raised when the GNS3 API returns an unexpected response."""
 
+    def __init__(self, message: str, *, status_code: int | None = None, details: str = ""):
+        super().__init__(message)
+        self.status_code = status_code
+        self.details = details
+
 
 def _require_mapping(value: Any, field: str) -> dict[str, Any]:
     if not isinstance(value, dict):
@@ -57,9 +66,62 @@ def _require_port_number(value: Any, field: str) -> int:
     return value
 
 
+def _load_archive(path: Path) -> dict[str, Any]:
+    """Read the portable project without extracting or rewriting its files."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            names = archive.namelist()
+            if names.count("project.gns3") != 1:
+                raise TopologyError("工程包根目录必须包含唯一的 project.gns3")
+            document = json.loads(archive.read("project.gns3").decode("utf-8"))
+            # Check all device files before offering to replace an existing project.
+            damaged = archive.testzip()
+            if damaged is not None:
+                raise TopologyError(f"工程包内文件损坏: {damaged}")
+    except (zipfile.BadZipFile, zlib.error, RuntimeError, UnicodeError, json.JSONDecodeError) as exc:
+        raise TopologyError(f"无法读取 GNS3 工程包 {path}: {exc}") from exc
+
+    project = _require_mapping(document, "project.gns3")
+    _require_non_empty_string(project.get("project_id"), "project_id")
+    name = _require_non_empty_string(project.get("name"), "name")
+    if name != project["name"] or name in {".", ".."} or any(c in name for c in "/\\\0"):
+        raise TopologyError(f"工程名称无效: {name!r}")
+    topology = _require_mapping(project.get("topology"), "topology")
+    nodes, links = topology.get("nodes"), topology.get("links")
+    if not isinstance(nodes, list) or not isinstance(links, list):
+        raise TopologyError("工程包的 topology.nodes 和 topology.links 必须是数组")
+    ids, node_names = set(), set()
+    for index, node in enumerate(nodes):
+        prefix = f"nodes[{index}]"
+        _require_mapping(node, prefix)
+        node_id = _require_non_empty_string(node.get("node_id"), f"{prefix}.node_id")
+        node_name = _require_non_empty_string(node.get("name"), f"{prefix}.name")
+        _require_non_empty_string(node.get("node_type"), f"{prefix}.node_type")
+        _require_mapping(node.get("properties", {}), f"{prefix}.properties")
+        if node_id in ids or node_name in node_names:
+            raise TopologyError(f"工程包节点名称或 ID 重复: {node_name}")
+        ids.add(node_id)
+        node_names.add(node_name)
+    for index, link in enumerate(links):
+        endpoints = _require_mapping(link, f"links[{index}]").get("nodes")
+        if not isinstance(endpoints, list) or len(endpoints) != 2:
+            raise TopologyError(f"links[{index}] 必须包含两个端点")
+        for endpoint in endpoints:
+            if _require_mapping(endpoint, "endpoint").get("node_id") not in ids:
+                raise TopologyError(f"links[{index}] 引用了不存在的节点")
+    return {
+        "project": {"name": name, "auto_start": False},
+        "nodes": nodes,
+        "links": links,
+        "archive_images": {p for p in names if p.startswith("images/")},
+    }
+
+
 def load_topology(topology_path: str | Path) -> tuple[Path, dict[str, Any]]:
     path = Path(topology_path).resolve()
     try:
+        if path.suffix.lower() == ".gns3project":
+            return path, _load_archive(path)
         with path.open("r", encoding="utf-8") as file:
             topology = json.load(file)
     except FileNotFoundError as exc:
@@ -234,20 +296,27 @@ class GNS3Client:
         *,
         expected: tuple[int, ...],
         payload: dict[str, Any] | None = None,
+        archive: BinaryIO | None = None,
     ) -> requests.Response:
+        options = (
+            {"data": archive, "headers": {"Content-Type": "application/octet-stream"},
+             "timeout": (self.timeout, 600)}
+            if archive is not None else {"json": payload, "timeout": self.timeout}
+        )
         try:
             response = self.session.request(
                 method,
                 f"{self.server}{path}",
-                json=payload,
-                timeout=self.timeout,
+                **options,
             )
         except requests.RequestException as exc:
             raise GNS3APIError(f"无法连接 GNS3 服务 {self.server}: {exc}") from exc
         if response.status_code not in expected:
             details = response.text.strip()
             raise GNS3APIError(
-                f"GNS3 API {method} {path} 返回 {response.status_code}: {details}"
+                f"GNS3 API {method} {path} 返回 {response.status_code}: {details}",
+                status_code=response.status_code,
+                details=details,
             )
         return response
 
@@ -264,6 +333,26 @@ class GNS3Client:
         return self._request(
             "POST", "/projects", expected=(201,), payload={"name": name}
         ).json()
+
+    def import_project(self, path: Path) -> dict[str, Any]:
+        # Reusing the exported UUID would trigger GNS3's snapshot restore mode.
+        project_id = str(uuid4())
+        with path.open("rb") as stream:
+            project = self._request(
+                "POST", f"/projects/{project_id}/import", expected=(200, 201), archive=stream
+            ).json()
+        if project.get("project_id") != project_id:
+            raise GNS3APIError("GNS3 返回的工程 ID 与请求导入的 ID 不一致")
+        return project
+
+    def open_project(self, project_id: str) -> None:
+        self._request("POST", f"/projects/{project_id}/open", expected=(200, 201, 204))
+
+    def list_nodes(self, project_id: str) -> list[dict[str, Any]]:
+        return self._request("GET", f"/projects/{project_id}/nodes", expected=(200,)).json()
+
+    def list_links(self, project_id: str) -> list[dict[str, Any]]:
+        return self._request("GET", f"/projects/{project_id}/links", expected=(200,)).json()
 
     def delete_project(self, project_id: str) -> None:
         try:
@@ -504,9 +593,8 @@ def configure_nodes(
                 client.stop_node(project_id, runtime["node_id"])
                 runtime["status"] = "stopped"
                 print(f"  [OK] 配置已保存并关闭: {name}")
-        elif driver == "vpcs":
-            config_vpcs_commands(console, commands, host=host)
         else:
+            # Both VPCS and raw scripts already contain the complete command sequence.
             config_raw(console, commands, host=host)
     print("[OK] 所有设备配置已应用")
 
@@ -533,36 +621,128 @@ def stop_nodes(
     return stopped, always_running
 
 
-def build_topology(
-    topology_path: str | Path,
-    *,
-    server: str = DEFAULT_GNS3_SERVER,
-    state_path: str | Path | None = None,
-    apply_config: bool = True,
-    resource_url: str | None = None,
-    cache_dir: Path | None = None,
-    ssh: str | None = None,
-    ssh_config: Path | None = None,
-) -> dict[str, Any]:
-    topology_file, topology = load_topology(topology_path)
-    topology_dir = topology_file.parent
-    runtime_path = (
-        Path(state_path).resolve()
-        if state_path is not None
-        else topology_dir / "build_state.json"
+def _missing_project_directory(exc: GNS3APIError, path: str) -> bool:
+    if exc.status_code != 409 or not path:
+        return False
+    try:
+        body = json.loads(exc.details)
+    except ValueError:
+        return False
+    message = body.get("message") if isinstance(body, dict) else None
+    prefix = f"Cannot delete project directory {path}: "
+    return (
+        isinstance(message, str)
+        and message.startswith((prefix + "[WinError 2]", prefix + "[WinError 3]", prefix + "[Errno 2]"))
+        and message.endswith(f": {path!r}")
     )
-    if resource_url is not None:
-        if cache_dir is None:
-            cache_root = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME")
-            cache_dir = (Path(cache_root) if cache_root else Path.home() / ".cache") / "GNS3Course" / "cache"
-        try:
-            prepare_resources(topology, server, resource_url, cache_dir, ssh, ssh_config)
-        except (ValueError, OSError, requests.RequestException, subprocess.SubprocessError, tarfile.TarError) as exc:
-            raise TopologyError(f"实验镜像准备失败: {exc}") from exc
-    client = GNS3Client(server)
 
+
+def _remove_for_rebuild(client: GNS3Client, project: dict[str, Any]) -> None:
+    project_id = project["project_id"]
+    path = project.get("path", "")
+    try:
+        client.remove_project(project_id)
+    except GNS3APIError as exc:
+        if not _missing_project_directory(exc, path):
+            raise
+        print("[WARN] 项目目录不存在，尝试强制清理 GNS3 项目记录。")
+        try:
+            client.remove_project(project_id, force=True)
+        except GNS3APIError as retry:
+            if not _missing_project_directory(retry, path):
+                raise
+            # GNS3 2.2 ignores force and calls rmtree before unregistering the project.
+            directory = Path(path)
+            if (
+                urlsplit(client.server).hostname not in {"localhost", "127.0.0.1", "::1"}
+                or not directory.is_absolute()
+                or directory.drive.startswith("\\\\")
+                or directory.name != project_id
+                or str(UUID(project_id)) != project_id
+            ):
+                raise
+            current = client.get_project(project_id)
+            if (
+                current.get("path") != path
+                or current.get("name") != project["name"]
+                or current.get("status") != "closed"
+            ):
+                raise
+            print(f"[WARN] 为本机 GNS3 补建空项目目录后重试删除：{directory}")
+            directory.mkdir()
+            client.remove_project(project_id)
+
+    if any(
+        p.get("project_id") == project_id or p.get("name") == project["name"]
+        for p in client.list_projects()
+    ):
+        raise GNS3APIError(f"旧项目记录或同名项目仍存在，已停止重建：{project['name']}")
+
+
+def _import_archive(
+    client: GNS3Client,
+    path: Path,
+    topology: dict[str, Any],
+    confirm_replace: Callable[[str], bool] | None,
+):
+    name = topology["project"]["name"]
+    # GNS3 silently renames imported projects on conflict instead of returning 409.
+    matches = [p for p in client.list_projects() if p.get("name") == name]
+    if matches:
+        if len(matches) != 1 or not matches[0].get("project_id") or confirm_replace is None:
+            raise GNS3APIError(f"同名项目已存在: {name}", status_code=409)
+        if not confirm_replace(name):
+            print("已取消构建，保留原项目。")
+            return None
+        _remove_for_rebuild(client, matches[0])
+
+    project = client.import_project(path)
+    project_id = project["project_id"]
+    try:
+        if project["name"] != name:
+            raise GNS3APIError(f"导入后项目名称发生变化: {name} -> {project['name']}")
+        if project.get("status") != "opened":
+            client.open_project(project_id)
+        nodes = client.list_nodes(project_id)
+        links = client.list_links(project_id)
+        by_name = {node["name"]: node for node in nodes}
+        if len(nodes) != len(by_name) or by_name.keys() != {n["name"] for n in topology["nodes"]}:
+            raise GNS3APIError("导入后的节点与工程包不一致")
+        if len(links) != len(topology["links"]):
+            raise GNS3APIError("导入后的链路数量与工程包不一致")
+        for node in nodes:
+            _require_non_empty_string(node.get("node_id"), "node_id")
+        for link in links:
+            _require_non_empty_string(link.get("link_id"), "link_id")
+    except Exception:
+        client.delete_project(project_id)
+        raise
+    print(f"[OK] 已导入工程: {name} ({project_id})，{len(nodes)} 个节点，{len(links)} 条链路")
+    return project_id, by_name, links
+
+
+def _create_from_templates(
+    client: GNS3Client,
+    topology: dict[str, Any],
+    topology_dir: Path,
+    apply_config: bool,
+    confirm_replace: Callable[[str], bool] | None,
+):
     resolved_templates = _resolve_templates(topology, client.list_templates())
-    project = client.create_project(topology["project"]["name"])
+    name = topology["project"]["name"]
+    try:
+        project = client.create_project(name)
+    except GNS3APIError as exc:
+        if exc.status_code != 409 or confirm_replace is None:
+            raise
+        matches = [p for p in client.list_projects() if p.get("name") == name]
+        if len(matches) != 1 or not matches[0].get("project_id"):
+            raise
+        if not confirm_replace(name):
+            print("已取消构建，保留原项目。")
+            return None
+        _remove_for_rebuild(client, matches[0])
+        project = client.create_project(name)
     project_id = project["project_id"]
     nodes_by_name: dict[str, dict[str, Any]] = {}
     links: list[dict[str, Any]] = []
@@ -619,6 +799,51 @@ def build_topology(
         client.delete_project(project_id)
         raise
 
+    return project_id, nodes_by_name, links
+
+
+def build_topology(
+    topology_path: str | Path,
+    *,
+    server: str = DEFAULT_GNS3_SERVER,
+    state_path: str | Path | None = None,
+    apply_config: bool = True,
+    resource_url: str | None = None,
+    cache_dir: Path | None = None,
+    ssh: str | None = None,
+    ssh_config: Path | None = None,
+    confirm_replace: Callable[[str], bool] | None = None,
+) -> dict[str, Any] | None:
+    topology_file, topology = load_topology(topology_path)
+    topology_dir = topology_file.parent
+    is_archive = topology_file.suffix.lower() == ".gns3project"
+    state_dir = topology_file.with_suffix("") if is_archive else topology_dir
+    runtime_path = (
+        Path(state_path).resolve()
+        if state_path is not None
+        else state_dir / "build_state.json"
+    )
+    if runtime_path == topology_file or runtime_path.suffix.lower() == ".gns3project":
+        raise TopologyError("状态文件不能覆盖拓扑源文件")
+    if runtime_path.is_dir() or runtime_path.parent.is_file():
+        raise TopologyError(f"状态文件路径无效: {runtime_path}")
+    if resource_url is not None:
+        if cache_dir is None:
+            cache_root = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME")
+            cache_dir = (Path(cache_root) if cache_root else Path.home() / ".cache") / "GNS3Course" / "cache"
+        try:
+            prepare_resources(topology, server, resource_url, cache_dir, ssh, ssh_config)
+        except (ValueError, OSError, requests.RequestException, subprocess.SubprocessError, tarfile.TarError) as exc:
+            raise TopologyError(f"实验镜像准备失败: {exc}") from exc
+    client = GNS3Client(server)
+
+    if is_archive:
+        result = _import_archive(client, topology_file, topology, confirm_replace)
+    else:
+        result = _create_from_templates(client, topology, topology_dir, apply_config, confirm_replace)
+    if result is None:
+        return None
+    project_id, nodes_by_name, links = result
     state = {
         "schema_version": 1,
         "topology_file": topology_file.name,
@@ -636,8 +861,9 @@ def build_topology(
     configuration_failure = None
     if apply_config:
         try:
-            configure_nodes(topology, topology_dir, nodes_by_name,
-                            client=client, project_id=project_id)
+            if not is_archive:
+                configure_nodes(topology, topology_file.parent, nodes_by_name,
+                                client=client, project_id=project_id)
         except Exception as exc:
             configuration_failure = exc
             state["configuration_error"] = str(exc)
@@ -680,6 +906,11 @@ def configure_existing(
     state_path: str | Path | None = None,
 ) -> dict[str, Any]:
     topology_file, topology = load_topology(topology_path)
+    if topology_file.suffix.lower() == ".gns3project":
+        raise TopologyError(
+            "工程包内置配置随导入恢复。重新下发外部配置请指定 topology.json 和 "
+            f"--state \"{topology_file.with_suffix('') / 'build_state.json'}\""
+        )
     runtime_path = (
         Path(state_path).resolve()
         if state_path is not None

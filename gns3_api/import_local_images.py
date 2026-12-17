@@ -128,6 +128,14 @@ def archive_tags(path, *, expected_tag=None):
     return tags
 
 
+def file_digest(path, algorithm):
+    digest = hashlib.new(algorithm)
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def local_files(root, required):
     if not root.is_dir():
         raise ValueError(f"镜像目录不存在: {root}")
@@ -141,12 +149,7 @@ def local_files(root, required):
         if len(matches) != 1:
             raise ValueError(f"{root}: {filename} 应有一个本地文件，实际找到 {len(matches)} 个")
         path = matches[0]
-        with path.open("rb") as stream:
-            digest = hashlib.md5()
-            for block in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(block)
-            md5 = digest.hexdigest()
-        result[kind, filename] = (path, path.stat().st_size, md5)
+        result[kind, filename] = (path, path.stat().st_size, file_digest(path, "md5"))
     return result
 
 
@@ -366,21 +369,7 @@ class LocalImportController:
             self.request("DELETE", path)
 
 
-def install(api, ssh, specs, files, archives, builtins, *, reuse_ready=False):
-    rows = api.templates()
-    for name, kind in builtins.items():
-        if not any(row["name"] == name and row["template_type"] == kind and row["builtin"] for row in rows):
-            raise ValueError(f"缺少 GNS3 内置模板: {name}")
-    by_name = {row["name"]: row for row in rows}
-    qemu = [spec for spec in specs if spec["template_type"] == "qemu"]
-    for spec in specs:
-        if spec["template_type"] != "qemu":
-            matching_template(spec, rows)
-    kvm = False
-    if qemu:
-        prepare_qemu(api, qemu, rows)
-        endpoint = f"/computes/{quote(api.compute_id, safe='')}/qemu/capabilities"
-        kvm = "x86_64" in api.get(endpoint)["kvm"]
+def install_images(api, ssh, specs, files, archives):
     to_upload = pending_files(api, files)
     required = {spec["image"] for spec in specs if spec["template_type"] == "docker"}
     to_load = pending_archives(archives, docker_ids(ssh, api, required)) if archives else []
@@ -398,6 +387,25 @@ def install(api, ssh, specs, files, archives, builtins, *, reuse_ready=False):
             subprocess.run([*ssh, "docker image load"], stdin=stream, check=True, timeout=1800)
     if to_load and pending_archives(archives, docker_ids(ssh, api, required)):
         raise ValueError("加载后目标 compute 仍缺少 Docker 镜像")
+    return to_upload, to_load
+
+
+def install(api, ssh, specs, files, archives, builtins, *, reuse_ready=False):
+    rows = api.templates()
+    for name, kind in builtins.items():
+        if not any(row["name"] == name and row["template_type"] == kind and row["builtin"] for row in rows):
+            raise ValueError(f"缺少 GNS3 内置模板: {name}")
+    by_name = {row["name"]: row for row in rows}
+    qemu = [spec for spec in specs if spec["template_type"] == "qemu"]
+    for spec in specs:
+        if spec["template_type"] != "qemu":
+            matching_template(spec, rows)
+    kvm = False
+    if qemu:
+        prepare_qemu(api, qemu, rows)
+        endpoint = f"/computes/{quote(api.compute_id, safe='')}/qemu/capabilities"
+        kvm = "x86_64" in api.get(endpoint)["kvm"]
+    to_upload, to_load = install_images(api, ssh, specs, files, archives)
 
     probe = []
     for spec in qemu:

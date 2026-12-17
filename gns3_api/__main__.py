@@ -18,13 +18,24 @@ from .utils import RouterConfigError
 
 
 TOPOLOGIES_DIR = Path(__file__).resolve().parents[1] / "topologies"
+PROJECTS_DIR = TOPOLOGIES_DIR.parent / "gns3project"
 
 
 def _topology_path(value: Path) -> Path:
+    if value.suffix.lower() == ".gns3project":
+        if len(value.parts) == 1 and not value.is_file():
+            return PROJECTS_DIR / value
+        return value
     if value.suffix.lower() == ".json":
         return value
     if not value.is_absolute() and len(value.parts) == 1 and not value.is_dir():
-        return TOPOLOGIES_DIR / value / "topology.json"
+        archive = PROJECTS_DIR / f"{value}.gns3project"
+        if archive.is_file():
+            return archive
+        legacy = TOPOLOGIES_DIR / value / "topology.json"
+        if not legacy.is_file():
+            raise ValueError(f"未找到工程包 {archive} 或拓扑文件 {legacy}")
+        return legacy
     return value / "topology.json"
 
 
@@ -46,17 +57,20 @@ def _build_parser() -> argparse.ArgumentParser:
     topology = groups.add_parser("topology", help="校验、构建或配置拓扑")
     topology_commands = topology.add_subparsers(dest="action", required=True)
     for action, help_text in (
-        ("validate", "离线校验拓扑和配置文件"),
-        ("build", "创建并配置新工程"),
-        ("configure", "重新配置已有工程"),
+        ("validate", "离线校验工程包或拓扑定义"),
+        ("build", "导入工程包或按拓扑定义创建工程"),
+        ("configure", "使用 topology.json 重新配置已有工程"),
     ):
         command = topology_commands.add_parser(action, help=help_text)
-        command.add_argument("topology", type=Path, help="实验目录名或 topology.json 路径")
+        source_help = "实验目录名或 topology.json 路径"
+        if action != "configure":
+            source_help = "工程包名、.gns3project 路径、" + source_help
+        command.add_argument("topology", type=Path, help=source_help)
         if action != "validate":
             command.add_argument("--state", type=Path, help="覆盖 build_state.json 路径")
         if action == "build":
             _add_server(command)
-            command.add_argument("--no-config", action="store_true", help="跳过设备配置")
+            command.add_argument("--no-config", action="store_true", help="跳过外部设备配置，保留工程包内置配置")
             command.add_argument("--resource-url", default=DEFAULT_RESOURCE_URL, help="课程镜像 HTTP(S) 根地址")
             command.add_argument("--cache-dir", type=Path, help="本地课程镜像缓存目录")
             command.add_argument("--ssh", help="加载 Docker 镜像所用的 SSH 地址或别名")
@@ -78,6 +92,21 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _confirm_replace(name: str) -> bool:
+    print(f'项目“{name}”已存在。重新生成会删除原项目及其配置。')
+    while True:
+        try:
+            answer = input("是否重新生成项目？[yes/no] ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return False
+        if answer in ("yes", "y"):
+            return True
+        if answer in ("no", "n"):
+            return False
+        print("请输入 yes 或 y 确认，输入 no 或 n 取消。")
+
+
 def _run_topology(args: argparse.Namespace) -> None:
     topology = _topology_path(args.topology)
     if args.action == "validate":
@@ -89,6 +118,7 @@ def _run_topology(args: argparse.Namespace) -> None:
             apply_config=not args.no_config,
             resource_url=args.resource_url, cache_dir=args.cache_dir,
             ssh=args.ssh, ssh_config=args.ssh_config,
+            confirm_replace=_confirm_replace,
         )
     else:
         configure_existing(topology, state_path=args.state)
