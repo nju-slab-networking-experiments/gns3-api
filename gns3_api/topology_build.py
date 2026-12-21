@@ -16,11 +16,10 @@ from urllib.parse import urlsplit
 
 import requests
 from .course_resources import prepare_resources
-from .vm_bootstrap import DEFAULT_SERVER, controller_session, select_server
+from .vm_bootstrap import DEFAULT_RESOURCE_URL, DEFAULT_SERVER, controller_session, select_server
 from .utils import ConsoleDisconnected, config_raw, config_router, config_vpcs_commands
 
 DEFAULT_GNS3_SERVER = DEFAULT_SERVER
-DEFAULT_RESOURCE_URL = "http://172.29.7.84:11909"
 SUPPORTED_CONFIG_DRIVERS = {"docker_start", "ios", "vpcs", "raw"}
 STOPPABLE_NODE_TYPES = {
     "docker",
@@ -635,7 +634,8 @@ def build_topology(
     desktop = server is None and sys.platform == "win32"
     if resource_url is None and (hypervisor or ova):
         resource_url = DEFAULT_RESOURCE_URL
-    with select_server(topology, server, hypervisor, ova) as target:
+    with select_server(topology, server, hypervisor, ova, resource_url=resource_url or DEFAULT_RESOURCE_URL,
+                       cache_dir=cache_dir) as target:
         client = GNS3Client(target)
         state = _build_project(client, target, topology_file, topology, state_path, apply_config,
                                resource_url, cache_dir, ssh, ssh_config)
@@ -746,6 +746,7 @@ def _build_project(client, server, topology_file, topology, state_path, apply_co
             configuration_failure = exc
             state["configuration_error"] = str(exc)
             state["configuration_failed_at"] = datetime.now(timezone.utc).isoformat()
+            _write_state(runtime_path, state)
             print("[WARN] 配置失败；项目已保留，可修正后使用 configure 子命令重试")
         else:
             state["configured"] = True
@@ -759,8 +760,10 @@ def _build_project(client, server, topology_file, topology, state_path, apply_co
                 project_id,
                 nodes_by_name,
             )
-        except Exception:
+        except Exception as stop_error:
             print("[WARN] 节点关闭失败；项目已保留，请在 GNS3 中检查节点状态")
+            if configuration_failure is not None:
+                raise TopologyError(f"配置失败: {configuration_failure}。关闭节点也失败: {stop_error}") from configuration_failure
             raise
         state["nodes_stopped"] = True
         state["stopped_at"] = datetime.now(timezone.utc).isoformat()
@@ -846,13 +849,19 @@ def configure_existing(
         state["nodes"] = {
             name: _runtime_node(node) for name, node in nodes.items()
         }
+        _write_state(runtime_path, state)
         if topology["project"].get("stop_after_build", True):
-            stopped, always_running = stop_nodes(client, project_id, nodes)
+            try:
+                stopped, always_running = stop_nodes(client, project_id, nodes)
+            except Exception as stop_error:
+                if failure is not None:
+                    raise TopologyError(f"配置失败: {failure}。关闭节点也失败: {stop_error}") from failure
+                raise
             state["nodes_stopped"] = True
             state["stopped_at"] = datetime.now(timezone.utc).isoformat()
             state["stopped_nodes"] = stopped
             state["always_running_nodes"] = always_running
-        _write_state(runtime_path, state)
+            _write_state(runtime_path, state)
 
     if failure is not None:
         raise failure

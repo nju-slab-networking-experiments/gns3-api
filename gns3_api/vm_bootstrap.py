@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 import ctypes
+from dataclasses import dataclass
 import hashlib
 from ipaddress import IPv4Address, ip_address
 import json
@@ -19,11 +20,14 @@ import requests
 
 
 DEFAULT_SERVER = "http://127.0.0.1:3080/v2"
+DEFAULT_RESOURCE_URL = "http://172.29.7.84:11909"
+OVA_RESOURCE = "GNS3VM/GNS3 VM.ova"
 OVA_SHA256 = "1f20ec18db9287ce88e5923fba3d939fd5ee302c58053623671cbe1eff6f2b0c"
 VM_NAME = "NJU-Network-Lab"
 NESTED_ERROR = re.compile(
     r"virtualized (?:intel VT-x/EPT|AMD-V/RVI) is not supported|"
     r"nested (?:hardware )?virtualization is not supported|VERR_NEM_NOT_AVAILABLE_FOR_NESTED|"
+    r"cannot enable nested VT-x/AMD-V without nested-paging|"
     r"nested (?:VT-x|AMD-V|HW virtualization).{0,80}(?:not supported|unavailable)|"
     r"不支持虚拟化的 (?:Intel VT-x/EPT|AMD-V/RVI)|不支持嵌套虚拟化", re.I
 )
@@ -37,7 +41,7 @@ class PlatformUnavailable(VMError):
     """The selected backend cannot host a new VM. Trying another is safe."""
 
 
-def controller_session(server):
+def controller_session(server, *, desktop_auth=True):
     """Keep local controller calls off HTTP proxies without changing the user's environment."""
     session = requests.Session()
     host = urlsplit(server).hostname or ""
@@ -47,6 +51,10 @@ def controller_session(server):
         local = host == "localhost"
     if local:
         session.trust_env = False
+    if (desktop_auth and sys.platform == "win32" and host in ("127.0.0.1", "localhost", "::1")
+            and urlsplit(server).path.rstrip("/") == "/v2" and os.environ.get("APPDATA")):
+        from .desktop import local_auth
+        session.auth = local_auth(server)
     return session
 
 
@@ -103,6 +111,27 @@ def verify_ova(path):
             digest.update(chunk)
     if digest.hexdigest() != OVA_SHA256:
         raise VMError(f"OVA SHA-256 与课程 2.2.54 版本不一致: {path}")
+
+
+@dataclass(frozen=True)
+class CourseOVA:
+    """Deferred until the selected backend actually needs an import."""
+    resource_url: str = DEFAULT_RESOURCE_URL
+    cache_dir: Path | None = None
+
+    def resolve(self, home):
+        from .course_resources import cached_resource
+
+        local = home / "GNS3 VM.ova"
+        if local.exists():
+            verify_ova(local)
+            return local
+        try:
+            path, _ = cached_resource(self.cache_dir or home / "cache", self.resource_url,
+                                      OVA_RESOURCE, "ova", OVA_SHA256)
+            return path
+        except (ValueError, OSError) as exc:
+            raise VMError(f"无法获取课程 OVA，请检查校园网连接或通过 --ova 指定本地文件。{exc}") from exc
 
 
 def vm_resources():
@@ -220,12 +249,15 @@ def ensure_vm(hypervisor, ova):
                     driver.verify(state["id"])
                     print(f"[VM] 复用 {name} 课程 VM", flush=True)
                 else:
-                    image = ova.resolve() if ova else home / "GNS3 VM.ova"
-                    verify_ova(image)
                     if folder.exists():
                         raise VMError(f"发现未登记的虚拟机目录，请检查上次导入结果: {folder}")
                     if shutil.disk_usage(root).free < 8 * 1024**3:
                         raise VMError(f"导入课程 VM 需要至少 8 GiB 可用磁盘空间: {root}")
+                    if isinstance(ova, Path):
+                        image = ova.resolve()
+                        verify_ova(image)
+                    else:
+                        image = (ova or CourseOVA()).resolve(home)
                     print(f"[VM] 从 {image} 导入 {name} 课程 VM", flush=True)
                     identity = driver.create(image, *vm_resources())
                     state = {"backend": name, "ova": OVA_SHA256, "id": identity}
@@ -249,7 +281,7 @@ def ensure_vm(hypervisor, ova):
 
 
 @contextmanager
-def select_server(topology, server, hypervisor, ova):
+def select_server(topology, server, hypervisor, ova, *, resource_url=DEFAULT_RESOURCE_URL, cache_dir=None):
     if server is not None:
         if not server.strip() or hypervisor or ova:
             raise VMError("--server 不能为空，且与 --hypervisor、--ova 互斥")
@@ -263,5 +295,7 @@ def select_server(topology, server, hypervisor, ova):
     from .desktop import controller
     needs_vm = any((node.get("compute_id") or topology["templates"][node["template"]].get("compute_id")) == "vm"
                    for node in topology["nodes"])
+    if needs_vm and ova is None:
+        ova = CourseOVA(resource_url, cache_dir)
     with controller(needs_vm, hypervisor, ova, topology["project"]["name"]) as local:
         yield local

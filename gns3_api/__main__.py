@@ -59,7 +59,7 @@ def _build_parser() -> argparse.ArgumentParser:
             _add_server(command)
             command.set_defaults(server=None)
             command.add_argument("--hypervisor", choices=("vmware", "virtualbox"), help="使用指定平台的课程 VM")
-            command.add_argument("--ova", type=Path, help="本地课程版 GNS3 VM 2.2.54 OVA 文件")
+            command.add_argument("--ova", type=Path, help="指定本地课程版 OVA；省略时新建 VM 会按需下载")
             command.add_argument("--no-config", action="store_true", help="跳过设备配置")
             command.add_argument("--open-desktop", action="store_true", help="构建后用 Windows Desktop 打开工程")
             command.add_argument("--no-browser", action="store_true", help=argparse.SUPPRESS)
@@ -104,7 +104,8 @@ def _run_topology(args: argparse.Namespace) -> None:
             if args.open_desktop:
                 from .desktop import open_project
                 try:
-                    open_project(state["desktop_file"])
+                    needs_vm = any(node.get("compute_id") == "vm" for node in state["nodes"].values())
+                    open_project(state["desktop_file"], needs_vm=needs_vm)
                 except (OSError, ValueError, subprocess.SubprocessError) as exc:
                     print(f"[WARN] 请手动打开上述工程文件: {exc}")
     else:

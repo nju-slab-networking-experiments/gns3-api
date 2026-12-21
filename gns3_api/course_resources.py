@@ -11,6 +11,7 @@ from urllib.parse import quote, urlsplit
 
 import requests
 
+from .vm_bootstrap import controller_session
 from .import_local_images import (
     LocalImportController, archive_tags, ensure_docker_ssh, image_list_path, install,
     load_course_catalog, specs_from_rows, ssh_command,
@@ -77,7 +78,12 @@ def _identify(path, kind, expected):
 
 def cached_resource(cache_dir, resource_url, name, kind, expected):
     path = _cache_path(cache_dir, name)
-    metadata = _metadata(path)
+    # The course OVA has a trusted, version-pinned digest, independent of cache metadata.
+    pinned = expected if kind == "ova" else None
+    if pinned and path.is_file() and _digest(path, ("sha256",))[0] == pinned:
+        print(f"[cache] {name}", flush=True)
+        return path, pinned
+    metadata = None if pinned else _metadata(path)
     if (metadata and path.is_file() and path.stat().st_size == metadata["size"]
             and _digest(path, ("sha256",))[0] == metadata["sha256"]):
         print(f"[cache] {name}", flush=True)
@@ -91,8 +97,10 @@ def cached_resource(cache_dir, resource_url, name, kind, expected):
     part = metadata_part = None
     try:
         print(f"[download] {url}", flush=True)
-        with requests.get(url, stream=True, timeout=(10, 60), allow_redirects=False,
-                          headers={"Accept-Encoding": "identity"}) as response:
+        with (controller_session(url, desktop_auth=False) if pinned else requests.Session()) as session, session.get(
+            url, stream=True, timeout=(10, 60), allow_redirects=False,
+            headers={"Accept-Encoding": "identity"}
+        ) as response:
             response.raise_for_status()
             if response.status_code != 200:
                 raise ValueError(f"{name}: HTTP {response.status_code}")
@@ -100,6 +108,7 @@ def cached_resource(cache_dir, resource_url, name, kind, expected):
             if length <= 0:
                 raise ValueError(f"{name}: 缺少有效的 Content-Length")
             size = 0
+            next_percent = 10
             digest = hashlib.sha256()
             with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".part", delete=False) as stream:
                 part = Path(stream.name)
@@ -109,8 +118,16 @@ def cached_resource(cache_dir, resource_url, name, kind, expected):
                         raise ValueError(f"{name}: 下载长度超过 {length}")
                     stream.write(chunk)
                     digest.update(chunk)
+                    if pinned and size * 100 >= next_percent * length:
+                        print(f"[download] {name} {size * 100 // length}%", flush=True)
+                        next_percent = (size * 100 // length // 10 + 1) * 10
         if size != length:
             raise ValueError(f"{name}: 下载长度为 {size}，预期 {length}")
+        if pinned:
+            if digest.hexdigest() != pinned:
+                raise ValueError("课程 OVA 的 SHA-256 校验失败")
+            part.replace(path)
+            return path, pinned
         if metadata and digest.hexdigest() != metadata["sha256"]:
             raise ValueError(f"{name}: 服务器内容与此前缓存的 SHA-256 不一致")
         identity = _identify(part, kind, expected)

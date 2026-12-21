@@ -57,13 +57,21 @@ python -m gns3_api --help
 
 ## Windows 本地创建课程 VM
 
+安装 GNS3 Desktop 2.2.54 后无需先打开软件。解压课程包，进入目录执行 `.\start.ps1 lab1-start --open-desktop`。不加 `--open-desktop` 也会准备配置和工程，稍后可自行打开输出的 `.gns3` 文件。软件安装仍是独立步骤。
+
+首次运行时，脚本仅为没有默认配置的用户创建本地服务器配置，监听 `127.0.0.1:3080`，使用随机生成的本机 API 密码。密码保存在当前用户的 `%APPDATA%\GNS3\2.2\gns3_server.ini`，请勿分享该文件。构建成功并核对工程文件后才会初始化 `gns3_gui.ini`，跳过 Setup Wizard。已有界面配置、旧版配置或系统统一配置会保留，原先启用的向导仍可能出现。需要手动配置时可从 Desktop 的 Help 菜单打开 Setup Wizard。
+
+为避免首次联网时更新提示挡住工程加载窗口，脚本将新配置的首次自动更新检查推迟一个检查周期（7 天）。如果首次使用 `--open-desktop` 时已超过这个周期，脚本只刷新自己创建且从未使用、未经修改的初始配置。后续自动检查仍开启，也可在 Help 菜单中手动检查更新。
+
 Windows x86-64 上可以直接使用已安装的 VMware Workstation（首次导入需要 OVF Tool）或 VirtualBox。需要可用的 Host-only 网络和 DHCP。使用本机课程版 GNS3 2.2.54 OVA 时，在仓库根目录运行：
 
 ```powershell
 python -m gns3_api topology build lab1-start --ova "D:\course\GNS3 VM.ova"
 ```
 
-首次导入会校验课程 OVA 的 SHA-256。也可以把同一份文件放在 `%LOCALAPPDATA%\GNS3Course\GNS3 VM.ova`，直接运行 `python -m gns3_api topology build lab1-start`。OVA 由本地文件提供，设备镜像仍按下文的 VM、缓存、资源服务顺序准备。
+也可以省略 `--ova`，直接运行 `python -m gns3_api topology build lab1-start`。只有新建 VM 时才需要 OVA。脚本依次检查显式指定的文件、`%LOCALAPPDATA%\GNS3Course\GNS3 VM.ova` 和缓存，缺少时从校园网资源服务的 `GNS3VM/GNS3%20VM.ova` 下载约 1 GB。默认缓存为 `%LOCALAPPDATA%\GNS3Course\cache\GNS3VM\GNS3 VM.ova`，可通过 `--resource-url` 和 `--cache-dir` 与设备镜像一起更改资源根地址及缓存目录。
+
+导入前按课程版本校验 SHA-256。显式指定的文件缺失或手动放置的文件校验失败时会报错，不覆盖用户文件。缓存损坏时会重新下载，下载完整且校验通过后才替换缓存。
 
 - 请先安装 GNS3 Desktop 2.2。Windows 自动接入读取 `%APPDATA%\GNS3\2.2\gns3_server.ini` 的本地 HTTP 端口。已启用的 GNS3 VM 由 Desktop 管理，脚本等待计算节点 `vm` 连接，不覆盖已有关联。连接失败时检查 Desktop 的 VM 设置。
 - 尚未关联时，先复用脚本管理的课程 VM，否则依次尝试 VMware 和 VirtualBox。脚本通过本地控制器登记 VM，工程留在 Desktop 的项目目录。可用 `--hypervisor vmware` 或 `--hypervisor virtualbox` 指定平台，`--ova` 只在需要导入时使用。

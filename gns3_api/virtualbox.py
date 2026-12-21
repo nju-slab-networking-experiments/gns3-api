@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import re
+import time
 
 from .vm_bootstrap import PlatformUnavailable, VMError, VM_NAME, run, tool_path
 
@@ -59,8 +60,22 @@ class VirtualBox:
             raise VMError(f"VirtualBox 课程 VM 处于 {state} 状态，请先检查虚拟机")
         return state == "running"
 
+    def needs_software_start(self):
+        return self._info().get("nested-hw-virt") == "off"
+
     def set_nested(self, enabled):
-        run(self.exe, "modifyvm", self.identity, "--nested-hw-virt", "on" if enabled else "off")
+        # A failed headless start can report poweroff before the write lock is released.
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                run(self.exe, "modifyvm", self.identity, "--nested-hw-virt", "on" if enabled else "off")
+                return
+            except VMError as exc:
+                if enabled or "VBOX_E_INVALID_OBJECT_STATE" not in str(exc) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(1)
+                if self.running():
+                    raise
 
     def start(self):
         run(self.exe, "startvm", self.identity, "--type", "headless", timeout=120)
@@ -77,12 +92,20 @@ class VirtualBox:
 
     def address(self):
         info = self._info()
+        # During power transitions VBoxManage can return a partial machine description.
+        if not info.get("macaddress1") or not info.get("hostonlyadapter1"):
+            return None
         mac = ":".join(re.findall("..", info["macaddress1"]))
         try:
             result = run(self.exe, "dhcpserver", "findlease", "--interface",
                          info["hostonlyadapter1"], "--mac-address", mac)
         except VMError as exc:
-            if "Could not find a lease" in str(exc):
+            # On a fresh Windows install the DHCP service creates the lease
+            # file only after the first request. Let wait_ready retry.
+            detail = str(exc)
+            if "Could not find a lease" in detail or (
+                "VERR_FILE_NOT_FOUND" in detail and "-Dhcpd.leases" in detail
+            ):
                 return None
             raise
         match = re.search(r"IP Address:\s*([\d.]+)", result)
