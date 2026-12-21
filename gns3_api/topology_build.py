@@ -1,4 +1,4 @@
-"""Build and configure a GNS3 project from a declarative topology file."""
+"""Import portable GNS3 projects or build them from declarative topology files."""
 
 from __future__ import annotations
 
@@ -9,15 +9,18 @@ import subprocess
 import tarfile
 import sys
 import time
+import zipfile
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import requests
 from .course_resources import prepare_resources
 from .vm_bootstrap import DEFAULT_RESOURCE_URL, DEFAULT_SERVER, controller_session, select_server
-from .utils import ConsoleDisconnected, config_raw, config_router, config_vpcs_commands
+from .utils import ConsoleDisconnected, config_raw, config_router
 
 DEFAULT_GNS3_SERVER = DEFAULT_SERVER
 SUPPORTED_CONFIG_DRIVERS = {"docker_start", "ios", "vpcs", "raw"}
@@ -40,6 +43,11 @@ class TopologyError(ValueError):
 class GNS3APIError(RuntimeError):
     """Raised when the GNS3 API returns an unexpected response."""
 
+    def __init__(self, message: str, *, status_code: int | None = None, details: str = ""):
+        super().__init__(message)
+        self.status_code = status_code
+        self.details = details
+
 
 def _require_mapping(value: Any, field: str) -> dict[str, Any]:
     if not isinstance(value, dict):
@@ -59,9 +67,69 @@ def _require_port_number(value: Any, field: str) -> int:
     return value
 
 
+def _load_archive(path: Path) -> dict[str, Any]:
+    """Read the portable project without extracting or rewriting its files."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            names = archive.namelist()
+            if names.count("project.gns3") != 1:
+                raise TopologyError("工程包根目录必须包含唯一的 project.gns3")
+            document = json.loads(archive.read("project.gns3").decode("utf-8"))
+            # Check all device files before offering to replace an existing project.
+            damaged = archive.testzip()
+            if damaged is not None:
+                raise TopologyError(f"工程包内文件损坏: {damaged}")
+    except (zipfile.BadZipFile, zlib.error, RuntimeError, UnicodeError, json.JSONDecodeError) as exc:
+        raise TopologyError(f"无法读取 GNS3 工程包 {path}: {exc}") from exc
+
+    project = _require_mapping(document, "project.gns3")
+    _require_non_empty_string(project.get("project_id"), "project_id")
+    name = _require_non_empty_string(project.get("name"), "name")
+    if name != project["name"] or name in {".", ".."} or any(c in name for c in "/\\\0"):
+        raise TopologyError(f"工程名称无效: {name!r}")
+    topology = _require_mapping(project.get("topology"), "topology")
+    nodes, links = topology.get("nodes"), topology.get("links")
+    if not isinstance(nodes, list) or not isinstance(links, list):
+        raise TopologyError("工程包的 topology.nodes 和 topology.links 必须是数组")
+    ids, node_names = set(), set()
+    for index, node in enumerate(nodes):
+        prefix = f"nodes[{index}]"
+        _require_mapping(node, prefix)
+        node_id = _require_non_empty_string(node.get("node_id"), f"{prefix}.node_id")
+        node_name = _require_non_empty_string(node.get("name"), f"{prefix}.name")
+        _require_non_empty_string(node.get("node_type"), f"{prefix}.node_type")
+        _require_mapping(node.get("properties", {}), f"{prefix}.properties")
+        if node_id in ids or node_name in node_names:
+            raise TopologyError(f"工程包节点名称或 ID 重复: {node_name}")
+        ids.add(node_id)
+        node_names.add(node_name)
+    names_by_id = {node["node_id"]: node["name"] for node in nodes}
+    for index, link in enumerate(links):
+        endpoints = _require_mapping(link, f"links[{index}]").get("nodes")
+        if not isinstance(endpoints, list) or len(endpoints) != 2:
+            raise TopologyError(f"links[{index}] 必须包含两个端点")
+        for endpoint in endpoints:
+            if _require_mapping(endpoint, "endpoint").get("node_id") not in ids:
+                raise TopologyError(f"links[{index}] 引用了不存在的节点")
+        link["endpoints"] = [
+            {"node": names_by_id[end["node_id"]],
+             "adapter": _require_port_number(end.get("adapter_number"), "adapter_number"),
+             "port": _require_port_number(end.get("port_number"), "port_number")}
+            for end in endpoints
+        ]
+    return {
+        "project": {"name": name, "auto_start": False},
+        "nodes": nodes,
+        "links": links,
+        "archive_images": {p for p in names if p.startswith("images/")},
+    }
+
+
 def load_topology(topology_path: str | Path) -> tuple[Path, dict[str, Any]]:
     path = Path(topology_path).resolve()
     try:
+        if path.suffix.lower() == ".gns3project":
+            return path, _load_archive(path)
         with path.open("r", encoding="utf-8") as file:
             topology = json.load(file)
     except FileNotFoundError as exc:
@@ -236,20 +304,27 @@ class GNS3Client:
         *,
         expected: tuple[int, ...],
         payload: dict[str, Any] | None = None,
+        archive: BinaryIO | None = None,
     ) -> requests.Response:
+        options = (
+            {"data": archive, "headers": {"Content-Type": "application/octet-stream"},
+             "timeout": (self.timeout, 600)}
+            if archive is not None else {"json": payload, "timeout": self.timeout}
+        )
         try:
             response = self.session.request(
                 method,
                 f"{self.server}{path}",
-                json=payload,
-                timeout=self.timeout,
+                **options,
             )
         except requests.RequestException as exc:
             raise GNS3APIError(f"无法连接 GNS3 服务 {self.server}: {exc}") from exc
         if response.status_code not in expected:
             details = response.text.strip()
             raise GNS3APIError(
-                f"GNS3 API {method} {path} 返回 {response.status_code}: {details}"
+                f"GNS3 API {method} {path} 返回 {response.status_code}: {details}",
+                status_code=response.status_code,
+                details=details,
             )
         return response
 
@@ -275,6 +350,17 @@ class GNS3Client:
         return self._request(
             "POST", "/projects", expected=(201,), payload={"name": name}
         ).json()
+
+    def import_project(self, path: Path) -> dict[str, Any]:
+        # Reusing the exported UUID would trigger GNS3's snapshot restore mode.
+        project_id = str(uuid4())
+        with path.open("rb") as stream:
+            project = self._request(
+                "POST", f"/projects/{project_id}/import", expected=(200, 201), archive=stream
+            ).json()
+        if project.get("project_id") != project_id:
+            raise GNS3APIError("GNS3 返回的工程 ID 与请求导入的 ID 不一致")
+        return project
 
     def delete_project(self, project_id: str) -> None:
         try:
@@ -534,9 +620,8 @@ def configure_nodes(
                 client.stop_node(project_id, runtime["node_id"])
                 runtime["status"] = "stopped"
                 print(f"  [OK] 配置已保存并关闭: {name}")
-        elif driver == "vpcs":
-            config_vpcs_commands(console, commands, host=host)
         else:
+            # Both VPCS and raw scripts already contain the complete command sequence.
             config_raw(console, commands, host=host)
     print("[OK] 所有设备配置已应用")
 
@@ -563,108 +648,49 @@ def stop_nodes(
     return stopped, always_running
 
 
-def _reuse_project(client, topology, topology_file, runtime_path, server):
+def _expected_links(topology):
+    return {frozenset((e["node"], e["adapter"], e["port"]) for e in link["endpoints"])
+            for link in topology["links"]}
+
+
+def _link_set(nodes, links):
+    names = {node["node_id"]: node["name"] for node in nodes}
+    return {frozenset((names[e["node_id"]], e["adapter_number"], e["port_number"]) for e in link["nodes"])
+            for link in links}
+
+
+def _import_archive(client, path, topology):
     name = topology["project"]["name"]
-    saved = {}
-    if runtime_path.is_file():
-        saved = _require_mapping(json.loads(runtime_path.read_text(encoding="utf-8")), "build_state")
-        if saved.get("project_name") != name:
-            saved = {}
-
-    projects = client.list_projects()
-    project = next((row for row in projects if row["project_id"] == saved.get("project_id")), None)
-    if project is None:
-        matches = [row for row in projects if row["name"] == name]
-        if not matches:
-            return None
-        if len(matches) > 1:
-            raise TopologyError(f"存在多个同名工程 {name}，请指定对应的 --state 文件")
-        project = matches[0]
-        saved = {}
-
+    project = client.import_project(path)
     project_id = project["project_id"]
-    if project["status"] == "closed":
-        client.open_project(project_id)
-    elif project["status"] != "opened":
-        raise TopologyError(f"工程 {name} 当前状态为 {project['status']}，请稍后重试")
-
-    nodes = client.list_nodes(project_id)
-    links = client.list_links(project_id)
-    if not saved:
-        # A name alone can refer to a different project. Allow student additions.
-        names = {node["node_id"]: node["name"] for node in nodes}
-        expected_nodes = {node["name"] for node in topology["nodes"]}
-        expected_links = {
-            frozenset((end["node"], end["adapter"], end["port"]) for end in link["endpoints"])
-            for link in topology["links"]
-        }
-        actual_links = {
-            frozenset((names[end["node_id"]], end["adapter_number"], end["port_number"])
-                      for end in link["nodes"])
-            for link in links
-        }
-        if not expected_nodes.issubset(names.values()) or not expected_links.issubset(actual_links):
-            raise TopologyError(f"同名工程 {name} 的节点或链路与拓扑不符，请核对工程和 --state 文件")
-        saved = {"schema_version": 1, "topology_file": topology_file.name,
-                 "project_id": project_id, "project_name": name, "configured": None}
-
-    saved.update(server=server, nodes={node["name"]: _runtime_node(node) for node in nodes},
-                 link_ids=[link["link_id"] for link in links])
-    _write_state(runtime_path, saved)
-    print(f"[OK] 已打开已有工程: {project['name']} ({project_id})，保留当前设备配置")
-    if saved.get("configuration_error"):
-        print(f"[WARN] 上次配置未完成: {saved['configuration_error']}。可用 topology configure 显式重试。")
-    return saved
+    try:
+        if project["name"] != name:
+            raise GNS3APIError(f"导入后项目名称发生变化: {name} -> {project['name']}")
+        if project.get("status") != "opened":
+            client.open_project(project_id)
+        nodes = client.list_nodes(project_id)
+        links = client.list_links(project_id)
+        by_name = {node["name"]: node for node in nodes}
+        if len(nodes) != len(by_name) or by_name.keys() != {n["name"] for n in topology["nodes"]}:
+            raise GNS3APIError("导入后的节点与工程包不一致")
+        if (len(links) != len(topology["links"])
+                or _link_set(nodes, links) != _expected_links(topology)):
+            raise GNS3APIError("导入后的链路数量与工程包不一致")
+        for spec in topology["nodes"]:
+            if by_name[spec["name"]]["node_type"] != spec["node_type"]:
+                raise GNS3APIError(f"导入后节点类型变化: {spec['name']}")
+        for node in nodes:
+            _require_non_empty_string(node.get("node_id"), "node_id")
+        for link in links:
+            _require_non_empty_string(link.get("link_id"), "link_id")
+    except Exception:
+        client.delete_project(project_id)
+        raise
+    print(f"[OK] 已导入工程: {name} ({project_id})，{len(nodes)} 个节点，{len(links)} 条链路")
+    return project_id, by_name, links
 
 
-def build_topology(
-    topology_path: str | Path,
-    *,
-    server: str | None = None,
-    hypervisor: str | None = None,
-    ova: Path | None = None,
-    state_path: str | Path | None = None,
-    apply_config: bool = True,
-    resource_url: str | None = None,
-    cache_dir: Path | None = None,
-    ssh: str | None = None,
-    ssh_config: Path | None = None,
-) -> dict[str, Any]:
-    topology_file, topology = load_topology(topology_path)
-    desktop = server is None and sys.platform == "win32"
-    if resource_url is None and (hypervisor or ova):
-        resource_url = DEFAULT_RESOURCE_URL
-    with select_server(topology, server, hypervisor, ova, resource_url=resource_url or DEFAULT_RESOURCE_URL,
-                       cache_dir=cache_dir) as target:
-        client = GNS3Client(target)
-        state = _build_project(client, target, topology_file, topology, state_path, apply_config,
-                               resource_url, cache_dir, ssh, ssh_config)
-        if desktop:
-            from .desktop import project_file
-            project = client.get_project(state["project_id"])
-            state["desktop_file"] = str(project_file(project))
-        return state
-
-
-def _build_project(client, server, topology_file, topology, state_path, apply_config,
-                   resource_url, cache_dir, ssh, ssh_config):
-    topology_dir = topology_file.parent
-    runtime_path = (
-        Path(state_path).resolve()
-        if state_path is not None
-        else topology_dir / "build_state.json"
-    )
-    existing = _reuse_project(client, topology, topology_file, runtime_path, server)
-    if existing is not None:
-        return existing
-    if resource_url is not None:
-        if cache_dir is None:
-            cache_root = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME")
-            cache_dir = (Path(cache_root) if cache_root else Path.home() / ".cache") / "GNS3Course" / "cache"
-        try:
-            prepare_resources(topology, server, resource_url, cache_dir, ssh, ssh_config)
-        except (ValueError, OSError, requests.RequestException, subprocess.SubprocessError, tarfile.TarError) as exc:
-            raise TopologyError(f"实验镜像准备失败: {exc}") from exc
+def _create_from_templates(client, topology, topology_dir, apply_config):
     resolved_templates = _resolve_templates(topology, client.list_templates())
     project = client.create_project(topology["project"]["name"])
     project_id = project["project_id"]
@@ -723,6 +749,117 @@ def _build_project(client, server, topology_file, topology, state_path, apply_co
         client.delete_project(project_id)
         raise
 
+    return project_id, nodes_by_name, links
+
+
+def _reuse_project(client, topology, topology_file, runtime_path, server):
+    name = topology["project"]["name"]
+    saved = {}
+    if runtime_path.is_file():
+        saved = _require_mapping(json.loads(runtime_path.read_text(encoding="utf-8")), "build_state")
+        if saved.get("project_name") != name:
+            saved = {}
+
+    projects = client.list_projects()
+    project = next((row for row in projects if row["project_id"] == saved.get("project_id")), None)
+    if project is None:
+        matches = [row for row in projects if row["name"] == name]
+        if not matches:
+            return None
+        if len(matches) > 1:
+            raise TopologyError(f"存在多个同名工程 {name}，请指定对应的 --state 文件")
+        project = matches[0]
+        saved = {}
+
+    project_id = project["project_id"]
+    if project["status"] == "closed":
+        client.open_project(project_id)
+    elif project["status"] != "opened":
+        raise TopologyError(f"工程 {name} 当前状态为 {project['status']}，请稍后重试")
+
+    nodes = client.list_nodes(project_id)
+    links = client.list_links(project_id)
+    if not saved:
+        # A name alone can refer to a different project. Allow student additions.
+        names = {node["node_id"]: node["name"] for node in nodes}
+        expected_nodes = {node["name"] for node in topology["nodes"]}
+        expected_links = _expected_links(topology)
+        actual_links = _link_set(nodes, links)
+        if "archive_images" in topology:
+            types = {n["name"]: n["node_type"] for n in nodes}
+            if any(types.get(n["name"]) != n["node_type"] for n in topology["nodes"]):
+                raise TopologyError(f"同名工程 {name} 的设备与工程包不符，已保留原工程")
+        if not expected_nodes.issubset(names.values()) or not expected_links.issubset(actual_links):
+            raise TopologyError(f"同名工程 {name} 的节点或链路与拓扑不符，请核对工程和 --state 文件")
+        saved = {"schema_version": 1, "topology_file": topology_file.name,
+                 "project_id": project_id, "project_name": name, "configured": None}
+
+    saved.update(server=server, nodes={node["name"]: _runtime_node(node) for node in nodes},
+                 link_ids=[link["link_id"] for link in links])
+    _write_state(runtime_path, saved)
+    print(f"[OK] 已打开已有工程: {project['name']} ({project_id})，保留当前设备配置")
+    if saved.get("configuration_error"):
+        print(f"[WARN] 上次配置未完成: {saved['configuration_error']}。可用 topology configure 显式重试。")
+    return saved
+
+
+def build_topology(
+    topology_path: str | Path,
+    *,
+    server: str | None = None,
+    hypervisor: str | None = None,
+    ova: Path | None = None,
+    state_path: str | Path | None = None,
+    apply_config: bool = True,
+    resource_url: str | None = None,
+    cache_dir: Path | None = None,
+    ssh: str | None = None,
+    ssh_config: Path | None = None,
+) -> dict[str, Any]:
+    topology_file, topology = load_topology(topology_path)
+    if state_path is not None:
+        target = Path(state_path).resolve()
+        if target == topology_file or target.suffix.lower() == ".gns3project" or target.is_dir() or target.parent.is_file():
+            raise TopologyError("状态文件不能覆盖拓扑源文件或工程包，且必须是有效文件路径")
+    desktop = server is None and sys.platform == "win32"
+    if resource_url is None and (hypervisor or ova):
+        resource_url = DEFAULT_RESOURCE_URL
+    with select_server(topology, server, hypervisor, ova, resource_url=resource_url or DEFAULT_RESOURCE_URL,
+                       cache_dir=cache_dir) as target:
+        client = GNS3Client(target)
+        state = _build_project(client, target, topology_file, topology, state_path, apply_config,
+                               resource_url, cache_dir, ssh, ssh_config)
+        if desktop:
+            from .desktop import project_file
+            project = client.get_project(state["project_id"])
+            state["desktop_file"] = str(project_file(project))
+        return state
+
+
+def _build_project(client, server, topology_file, topology, state_path, apply_config,
+                   resource_url, cache_dir, ssh, ssh_config):
+    is_archive = "archive_images" in topology
+    topology_dir = topology_file.with_suffix("") if is_archive else topology_file.parent
+    runtime_path = (
+        Path(state_path).resolve()
+        if state_path is not None
+        else topology_dir / "build_state.json"
+    )
+    existing = _reuse_project(client, topology, topology_file, runtime_path, server)
+    if existing is not None:
+        return existing
+    if resource_url is not None:
+        if cache_dir is None:
+            cache_root = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME")
+            cache_dir = (Path(cache_root) if cache_root else Path.home() / ".cache") / "GNS3Course" / "cache"
+        try:
+            prepare_resources(topology, server, resource_url, cache_dir, ssh, ssh_config)
+        except (ValueError, OSError, requests.RequestException, subprocess.SubprocessError, tarfile.TarError) as exc:
+            raise TopologyError(f"实验镜像准备失败: {exc}") from exc
+    if is_archive:
+        project_id, nodes_by_name, links = _import_archive(client, topology_file, topology)
+    else:
+        project_id, nodes_by_name, links = _create_from_templates(client, topology, topology_dir, apply_config)
     state = {
         "schema_version": 1,
         "topology_file": topology_file.name,
@@ -740,8 +877,9 @@ def _build_project(client, server, topology_file, topology, state_path, apply_co
     configuration_failure = None
     if apply_config:
         try:
-            configure_nodes(topology, topology_dir, nodes_by_name,
-                            client=client, project_id=project_id)
+            if not is_archive:
+                configure_nodes(topology, topology_dir, nodes_by_name,
+                                client=client, project_id=project_id)
         except Exception as exc:
             configuration_failure = exc
             state["configuration_error"] = str(exc)
@@ -787,6 +925,8 @@ def configure_existing(
     state_path: str | Path | None = None,
 ) -> dict[str, Any]:
     topology_file, topology = load_topology(topology_path)
+    if "archive_images" in topology:
+        raise TopologyError("重新配置需要 JSON 拓扑，工程包自带配置")
     runtime_path = (
         Path(state_path).resolve()
         if state_path is not None
@@ -804,6 +944,12 @@ def configure_existing(
     server = state.get("server") or DEFAULT_GNS3_SERVER
     _require_non_empty_string(server, "build_state.server")
     nodes = _require_mapping(state.get("nodes"), "build_state.nodes")
+    # An old Lab1 state may still point at IOSv. Reject the mismatch before
+    # stopping any device or sending c3745 interface commands.
+    for spec in topology["nodes"]:
+        template = topology["templates"][spec["template"]]
+        if template.get("name") == "c3745" and nodes.get(spec["name"], {}).get("node_type") != "dynamips":
+            raise TopologyError(f"{spec['name']} 不匹配 c3745，已保留原工程配置")
     client = GNS3Client(server)
     state["configured"] = False
     state.pop("configured_at", None)

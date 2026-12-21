@@ -24,7 +24,7 @@ Windows 默认使用 GNS3 Desktop 2.2 当前用户的默认配置。直接运行
 
 启动脚本也接受完整子命令，例如 `.\start.ps1 topology validate lab1-start`。首次准备 Docker 镜像需要系统 OpenSSH 客户端。打包版默认将 SSH 密钥和主机信任记录放在 Windows 的 `%LOCALAPPDATA%\GNS3Course\ssh` 或 Unix 的 `${XDG_DATA_HOME:-$HOME/.local/share}/GNS3Course/ssh` 下。显式传入 `--ssh` 或 `--ssh-config` 时使用自选的 SSH 连接设置。
 
-运行时包只包含工具和 Lab1 初始态拓扑。Windows x64 可以使用下文的本地 VM 创建流程。Ubuntu 和 macOS 需要可访问的 GNS3 控制器及匹配的计算节点，可通过 `--server http://<控制器地址>/v2` 指定。课程 OVA 和 Docker 镜像目前使用 x86-64 架构。
+运行时包包含工具、Lab1 初始态 JSON 拓扑以及打包时存在的 `gns3project/lab1.gns3project`。Windows x64 可以使用下文的本地 VM 创建流程。Ubuntu 和 macOS 需要可访问的 GNS3 控制器及匹配的计算节点，可通过 `--server http://<控制器地址>/v2` 指定。课程 OVA 和 Docker 镜像目前使用 x86-64 架构。
 
 ## 从源码运行
 
@@ -80,6 +80,26 @@ python -m gns3_api topology build lab1-start --ova "D:\course\GNS3 VM.ova"
 - 对脚本导入的 VirtualBox 课程 VM，脚本会把已验证的 Host-only DHCP 地址写入该 VM 的地址属性，供 Desktop 发现。若网络发生变化后 Desktop 无法连接，请退出 Desktop 后重新执行构建命令刷新地址。
 - 首次导入课程 VM 时优先启用嵌套虚拟化，识别到明确的嵌套兼容性错误时关闭该选项后重试一次。VM 运行中保持其电源与虚拟化设置。需要 QEMU 时，脚本根据实际启动命令选择 KVM 或 TCG；若 KVM 恢复，会重新探测并更新受管模板。如果 IOSv 在初始化期间断开控制台且使用 KVM 的节点已退出，脚本只对该节点重试一次 TCG。复用已有工程时保留其节点参数。
 - 对新实验重复使用同一 VM 时可以省略 `--ova`。已建工程的再次配置请使用 `topology configure` 和原状态文件。
+
+## 直接导入 .gns3project
+
+将 GNS3 导出的便携工程包放在仓库根目录的 `gns3project/` 下。以 `gns3project/lab1.gns3project` 为例，在仓库根目录运行以下命令。
+
+```powershell
+python -m gns3_api topology validate lab1
+python -m gns3_api topology build lab1
+```
+
+也可传入 `lab1.gns3project` 或完整文件路径。使用简名时优先查找同名工程包，再查找 `topologies/<简名>/topology.json`。
+
+- `validate` 离线检查压缩包完整性、根目录的 `project.gns3`、节点和链路引用。
+- `build` 将原包上传到 GNS3，工程名称取自包内的 `name`。设备配置随包导入，无需准备 `topology.json` 或单独下发配置。`--no-config` 不会移除包内配置。
+- 导入后工具会打开工程，读取新的节点和链路 ID，并关闭可关机节点。默认状态文件为 `gns3project/lab1/build_state.json`，也可通过 `--state` 指定。开始实验时请在 GNS3 中启动设备。
+- 如需向导入的工程重新下发外部配置，使用节点名匹配的 JSON 拓扑和导入时的状态文件。例如 `python -m gns3_api topology configure lab1-start --state gns3project/lab1/build_state.json`。此命令会修改设备配置。
+
+工程包和 JSON 共用已有工程复用逻辑。优先按状态文件中的工程 ID 继续，否则校验唯一同名工程的节点和链路。设备或端口不匹配时保留原工程并报错，不删除重建。旧 IOSv 实验如需继续，可使用原工程关联的状态文件或直接在 Desktop 打开。新 Lab1 使用 Dynamips c3745，请勿将其 FastEthernet 配置下发给旧 IOSv 工程。
+
+Windows 默认控制器下，工程包里的 Docker、QEMU、NAT 会触发 VM 准备，即便导出文件把它们标为 local。导入保留原包，由 GNS3 分配实际计算节点。只按课程镜像名或 Docker 标签补齐资源，不需要导出机的模板 ID，不注册新模板。c3745 需要 `Cisco路由器/c3745-adventerprisek9-mz.124-15.T14.image`。仅导入可信来源的工程包。
 
 ## 拓扑目录结构
 

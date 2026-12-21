@@ -56,7 +56,7 @@ def fetch(path, digest, offline):
 def course_files(wheels, windows):
     files = ["README.md", "requirements.txt", "launch.py", "start.ps1" if windows else "start.sh"]
     for pattern in ("gns3_api/*.py", "gns3_api/course_templates.json", "gns3_api/initialize_vm_ssh.ps1",
-                    "topologies/lab1-start/topology.json", "topologies/lab1-start/configs/*.cfg"):
+                    "gns3project/lab1.gns3project", "topologies/lab1-start/topology.json", "topologies/lab1-start/configs/*.cfg"):
         files.extend(p.relative_to(ROOT).as_posix() for p in sorted(ROOT.glob(pattern)))
     for name in files:
         data = (ROOT / name).read_bytes()

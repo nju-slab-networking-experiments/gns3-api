@@ -19,13 +19,25 @@ from .utils import RouterConfigError
 
 
 TOPOLOGIES_DIR = Path(__file__).resolve().parents[1] / "topologies"
+PROJECTS_DIR = TOPOLOGIES_DIR.parent / "gns3project"
 
 
 def _topology_path(value: Path) -> Path:
+    if value.suffix.lower() == ".gns3project":
+        if len(value.parts) == 1 and not value.is_file():
+            return PROJECTS_DIR / value
+        return value
     if value.suffix.lower() == ".json":
         return value
-    if not value.is_absolute() and len(value.parts) == 1 and not value.is_dir():
-        return TOPOLOGIES_DIR / value / "topology.json"
+    # A prior portable import can leave a same-named directory containing only build_state.json.
+    if not value.is_absolute() and len(value.parts) == 1 and not (value / "topology.json").is_file():
+        archive = PROJECTS_DIR / f"{value}.gns3project"
+        if archive.is_file():
+            return archive
+        legacy = TOPOLOGIES_DIR / value / "topology.json"
+        if not legacy.is_file():
+            raise ValueError(f"未找到工程包 {archive} 或拓扑文件 {legacy}")
+        return legacy
     return value / "topology.json"
 
 
@@ -52,7 +64,7 @@ def _build_parser() -> argparse.ArgumentParser:
         ("configure", "重新配置已有工程"),
     ):
         command = topology_commands.add_parser(action, help=help_text)
-        command.add_argument("topology", type=Path, help="实验目录名或 topology.json 路径")
+        command.add_argument("topology", type=Path, help="实验目录名、.gns3project 或 topology.json 路径")
         if action != "validate":
             command.add_argument("--state", type=Path, help="覆盖 build_state.json 路径")
         if action == "build":
@@ -60,7 +72,7 @@ def _build_parser() -> argparse.ArgumentParser:
             command.set_defaults(server=None)
             command.add_argument("--hypervisor", choices=("vmware", "virtualbox"), help="使用指定平台的课程 VM")
             command.add_argument("--ova", type=Path, help="指定本地课程版 OVA；省略时新建 VM 会按需下载")
-            command.add_argument("--no-config", action="store_true", help="跳过设备配置")
+            command.add_argument("--no-config", action="store_true", help="跳过外部配置，保留包内配置")
             command.add_argument("--open-desktop", action="store_true", help="构建后用 Windows Desktop 打开工程")
             command.add_argument("--no-browser", action="store_true", help=argparse.SUPPRESS)
             command.add_argument("--resource-url", default=DEFAULT_RESOURCE_URL, help="课程镜像 HTTP(S) 根地址")

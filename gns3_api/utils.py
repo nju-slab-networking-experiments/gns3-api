@@ -407,6 +407,8 @@ def config_router(port, commands, host=GNS_VM, *, save=True):
 
         _send_ios_command(tn, "terminal length 0", IOS_PRIVILEGED_PROMPT)
         # Console scripts supply their own mode transitions, including vlan database.
+        if commands and commands[0].strip().lower() in ("config t", "conf t", "configure terminal"):
+            commands = commands[1:]
         console_script = bool(commands and commands[0].strip().lower() == "enable")
         if console_script:
             script_prompt = re.compile(

@@ -13,8 +13,8 @@ import requests
 
 from .vm_bootstrap import controller_session
 from .import_local_images import (
-    LocalImportController, archive_tags, ensure_docker_ssh, image_list_path, install,
-    load_course_catalog, specs_from_rows, ssh_command,
+    LocalImportController, archive_tags, ensure_docker_ssh, file_digest, image_filename, image_list_path, install,
+    install_images, load_course_catalog, specs_from_rows, ssh_command,
 )
 
 
@@ -42,15 +42,6 @@ def _cache_path(cache_dir, name):
     return destination
 
 
-def _digest(path, algorithms):
-    digests = [hashlib.new(algorithm) for algorithm in algorithms]
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            for digest in digests:
-                digest.update(chunk)
-    return [digest.hexdigest() for digest in digests]
-
-
 def _metadata_path(path):
     return path.with_name(path.name + ".json")
 
@@ -73,19 +64,19 @@ def _identify(path, kind, expected):
     if ((expected.endswith(".qcow2") and magic != b"QFI\xfb")
             or (kind == "dynamips" and magic != b"\x7fELF")):
         raise ValueError(f"{expected}: 设备镜像格式不符")
-    return _digest(path, ("md5",))[0]
+    return file_digest(path, "md5")
 
 
 def cached_resource(cache_dir, resource_url, name, kind, expected):
     path = _cache_path(cache_dir, name)
     # The course OVA has a trusted, version-pinned digest, independent of cache metadata.
     pinned = expected if kind == "ova" else None
-    if pinned and path.is_file() and _digest(path, ("sha256",))[0] == pinned:
+    if pinned and path.is_file() and file_digest(path, "sha256") == pinned:
         print(f"[cache] {name}", flush=True)
         return path, pinned
     metadata = None if pinned else _metadata(path)
     if (metadata and path.is_file() and path.stat().st_size == metadata["size"]
-            and _digest(path, ("sha256",))[0] == metadata["sha256"]):
+            and file_digest(path, "sha256") == metadata["sha256"]):
         print(f"[cache] {name}", flush=True)
         return path, metadata["identity"]
 
@@ -175,18 +166,59 @@ def _dependencies(topology, catalog, installed):
     return groups
 
 
+def _archive_dependencies(topology, catalog):
+    """Match portable nodes by image, since template IDs belong to the exporter."""
+    by_image = {}
+    for row in catalog.values():
+        kind = row["template_type"]
+        if kind == "docker" and DOCKER_TAG.fullmatch(row["image"]):
+            by_image[kind, row["image"]] = row
+        elif row["name"] in DEVICE_FOLDERS:
+            key = "hda_disk_image" if kind == "qemu" else "image"
+            by_image[kind, row[key]] = row
+
+    groups = {}
+    for node in topology["nodes"]:
+        kind = node["node_type"]
+        properties = node.get("properties", {})
+        image = properties.get("hda_disk_image" if kind == "qemu" else "image")
+        row = by_image.get((kind, image))
+        if row is None:
+            continue
+        # Portable exports use "local". GNS3 2.2 moves Docker and QEMU to the VM
+        # when it exists. Keep these separate until we know the compute inventory.
+        compute = None if kind in {"docker", "qemu"} else node.get("compute_id") or "local"
+        groups.setdefault(compute, {})[row["name"]] = row
+    return groups
+
+
 def prepare_resources(topology, server, resource_url, cache_dir, ssh=None, ssh_config=None):
     catalog = load_course_catalog()
     api = LocalImportController(server, "local", None)
-    groups = _dependencies(topology, catalog, api.templates())
+    is_archive = "archive_images" in topology
+    groups = (_archive_dependencies(topology, catalog) if is_archive
+              else _dependencies(topology, catalog, api.templates()))
     if not groups:
         return
-    computes = {compute["compute_id"]: compute for compute in api.get("/computes")}
+    computes = {c["compute_id"]: c for c in api.get("/computes")}
+    if None in groups:
+        target = "vm" if "vm" in computes else "local"
+        groups.setdefault(target, {}).update(groups.pop(None))
     for compute_id, rows in groups.items():
         if not computes.get(compute_id, {}).get("connected"):
             raise ValueError(f"目标 compute 未连接: {compute_id}")
         api.compute_id = compute_id
         specs, required_files, builtins = specs_from_rows(rows.values(), compute_id)
+        if is_archive:
+            referenced = {
+                (node["node_type"], value)
+                for node in topology["nodes"]
+                for value in node.get("properties", {}).values() if isinstance(value, str)
+            }
+            required_files = {
+                (kind, filename) for kind, filename in required_files & referenced
+                if f"images/{kind}/{filename}" not in topology["archive_images"]
+            }
         required_tags = {spec["image"] for spec in specs if spec["template_type"] == "docker"}
         installed_tags = {item["image"]: item for item in api.get(image_list_path(api, "docker"))} if required_tags else {}
         command = None
@@ -205,7 +237,7 @@ def prepare_resources(topology, server, resource_url, cache_dir, ssh=None, ssh_c
         inventory = {kind: api.get(image_list_path(api, kind)) for kind in sorted({key[0] for key in required_files})}
         for kind, filename in sorted(required_files):
             name = f"{folder_by_file[kind, filename]}/{filename}"
-            matches = [item for item in inventory[kind] if item["path"] == filename]
+            matches = [item for item in inventory[kind] if image_filename(item) == filename]
             if len(matches) > 1:
                 raise ValueError(f"目标 compute 上镜像名称不唯一: {filename}")
             if matches:
@@ -228,6 +260,9 @@ def prepare_resources(topology, server, resource_url, cache_dir, ssh=None, ssh_c
                 continue
             path, identity = cached_resource(cache_dir, resource_url, docker_path(tag), "docker", tag)
             archives[path] = {tag: identity}
-        install(api, command, specs, files, archives, builtins, reuse_ready=True)
+        if is_archive:
+            install_images(api, command, specs, files, archives)
+        else:
+            install(api, command, specs, files, archives, builtins, reuse_ready=True)
         if required_tags and required_tags - api.images():
             raise ValueError("目标 compute 上仍缺少 Docker 镜像，请重试")

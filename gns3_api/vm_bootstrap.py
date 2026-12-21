@@ -293,8 +293,13 @@ def select_server(topology, server, hypervisor, ova, *, resource_url=DEFAULT_RES
         yield DEFAULT_SERVER
         return
     from .desktop import controller
-    needs_vm = any((node.get("compute_id") or topology["templates"][node["template"]].get("compute_id")) == "vm"
-                   for node in topology["nodes"])
+    if "archive_images" in topology:
+        # Portable exports often label every node local. Desktop remaps VM devices at import.
+        needs_vm = any(node.get("compute_id") == "vm" or node["node_type"] in {"docker", "qemu", "nat"}
+                       for node in topology["nodes"])
+    else:
+        needs_vm = any((node.get("compute_id") or topology["templates"][node["template"]].get("compute_id")) == "vm"
+                       for node in topology["nodes"])
     if needs_vm and ova is None:
         ova = CourseOVA(resource_url, cache_dir)
     with controller(needs_vm, hypervisor, ova, topology["project"]["name"]) as local:

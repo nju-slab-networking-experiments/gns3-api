@@ -15,7 +15,7 @@
       "compute_id": "vm"
     },
     "core_router": {
-      "name": "Cisco IOSv",
+      "name": "c3745",
       "compute_id": "vm"
     },
     "client": {
@@ -56,6 +56,7 @@
       "name": "core-router",
       "template": "core_router",
       "position": {"x": 0, "y": 0},
+      "properties": {"slot2": "NM-1FE-TX"},
       "config": {"driver": "ios", "file": "configs/core-router.cfg"}
     },
     {
@@ -93,7 +94,7 @@
     {
       "endpoints": [
         {"node": "nat", "adapter": 0, "port": 0},
-        {"node": "core-router", "adapter": 3, "port": 0}
+        {"node": "core-router", "adapter": 2, "port": 0}
       ]
     },
     {
@@ -104,13 +105,13 @@
     },
     {
       "endpoints": [
-        {"node": "core-router", "adapter": 1, "port": 0},
+        {"node": "core-router", "adapter": 0, "port": 1},
         {"node": "sw-mgmt", "adapter": 0, "port": 0}
       ]
     },
     {
       "endpoints": [
-        {"node": "core-router", "adapter": 2, "port": 0},
+        {"node": "core-router", "adapter": 1, "port": 0},
         {"node": "sw-client", "adapter": 0, "port": 0}
       ]
     },
