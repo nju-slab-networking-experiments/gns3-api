@@ -14,6 +14,7 @@ from .topology_build import (
     build_topology,
     configure_existing,
     load_topology,
+    prepare_images,
 )
 from .utils import RouterConfigError
 
@@ -52,6 +53,13 @@ def _add_listing(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--output", type=Path, help="将 JSON 写入文件，省略时输出到终端")
 
 
+def _vm_options(command):
+    command.add_argument("--hypervisor", choices=("vmware", "virtualbox"), help="使用指定平台的课程 VM")
+    command.add_argument("--ova", type=Path, help="指定本地课程版 OVA；省略时新建 VM 会按需下载")
+    command.add_argument("--resource-url", default=DEFAULT_RESOURCE_URL, help="课程镜像 HTTP(S) 根地址")
+    command.add_argument("--cache-dir", type=Path, help="本地课程镜像缓存目录")
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m gns3_api", description="管理 GNS3 网络实验")
     groups = parser.add_subparsers(dest="group", required=True)
@@ -59,26 +67,29 @@ def _build_parser() -> argparse.ArgumentParser:
     topology = groups.add_parser("topology", help="校验、构建或配置拓扑")
     topology_commands = topology.add_subparsers(dest="action", required=True)
     for action, help_text in (
+        ("images", "只准备镜像，不创建或修改实验工程"),
         ("validate", "离线校验拓扑和配置文件"),
         ("build", "打开已有工程，缺少时创建并配置"),
         ("configure", "重新配置已有工程"),
     ):
         command = topology_commands.add_parser(action, help=help_text)
         command.add_argument("topology", type=Path, help="实验目录名、.gns3project 或 topology.json 路径")
-        if action != "validate":
+        if action in ("build", "configure"):
             command.add_argument("--state", type=Path, help="覆盖 build_state.json 路径")
-        if action == "build":
+        if action in ("build", "images"):
             _add_server(command)
             command.set_defaults(server=None)
-            command.add_argument("--hypervisor", choices=("vmware", "virtualbox"), help="使用指定平台的课程 VM")
-            command.add_argument("--ova", type=Path, help="指定本地课程版 OVA；省略时新建 VM 会按需下载")
+            _vm_options(command)
+        if action == "build":
             command.add_argument("--no-config", action="store_true", help="跳过外部配置，保留包内配置")
-            command.add_argument("--open-desktop", action="store_true", help="构建后用 Windows Desktop 打开工程")
+            command.add_argument("--open-desktop", action="store_true", help="构建后用本机 Desktop 打开工程")
             command.add_argument("--no-browser", action="store_true", help=argparse.SUPPRESS)
-            command.add_argument("--resource-url", default=DEFAULT_RESOURCE_URL, help="课程镜像 HTTP(S) 根地址")
-            command.add_argument("--cache-dir", type=Path, help="本地课程镜像缓存目录")
+        if action in ("build", "images"):
             command.add_argument("--ssh", help="加载 Docker 镜像所用的 SSH 地址或别名")
             command.add_argument("--ssh-config", type=Path, help="可选 OpenSSH 配置文件")
+    vm = groups.add_parser("vm", help="单独准备 GNS3 VM")
+    vm_actions = vm.add_subparsers(dest="action", required=True)
+    _vm_options(vm_actions.add_parser("prepare", help="创建或复用 VM 并关联本机 Desktop"))
     project = groups.add_parser("project", help="列出、停止或删除 GNS3 工程")
     project_commands = project.add_subparsers(dest="action", required=True)
     _add_listing(project_commands.add_parser("list", help="列出工程或导出 JSON"))
@@ -101,9 +112,14 @@ def _run_topology(args: argparse.Namespace) -> None:
     if args.action == "validate":
         path, _ = load_topology(topology)
         print(f"[OK] 拓扑定义校验通过: {path}")
+    elif args.action == "images":
+        prepare_images(topology, server=args.server, hypervisor=args.hypervisor, ova=args.ova,
+                       resource_url=args.resource_url, cache_dir=args.cache_dir,
+                       ssh=args.ssh, ssh_config=args.ssh_config)
+        print("[OK] 实验镜像已就绪")
     elif args.action == "build":
-        if args.open_desktop and (args.server or sys.platform != "win32"):
-            raise ValueError("--open-desktop 仅支持 Windows 默认 Desktop 控制器")
+        if args.open_desktop and (args.server or sys.platform not in ("win32", "linux")):
+            raise ValueError("--open-desktop 仅支持 Windows 或 Ubuntu 默认 Desktop 控制器")
         state = build_topology(
             topology, server=args.server, state_path=args.state,
             apply_config=not args.no_config,
@@ -148,7 +164,14 @@ def main(argv: list[str] | None = None) -> int:
             stream.reconfigure(encoding="utf-8")
     args = _build_parser().parse_args(argv)
     try:
-        if args.group == "topology":
+        if args.group == "vm":
+            from .desktop import controller
+            from .vm_bootstrap import CourseOVA
+            if sys.platform not in ("win32", "linux"):
+                raise ValueError("本地 VM 准备仅支持 Windows 和 Linux")
+            with controller(True, args.hypervisor, args.ova or CourseOVA(args.resource_url, args.cache_dir), None):
+                print("[OK] GNS3 VM 已关联并验证连接")
+        elif args.group == "topology":
             _run_topology(args)
         else:
             _run_server_command(args)

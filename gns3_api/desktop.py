@@ -4,8 +4,11 @@ import configparser
 from contextlib import contextmanager
 import json
 import os
+import platform
 from pathlib import Path
 import secrets
+import shutil
+import sys
 import subprocess
 import tempfile
 import time
@@ -13,13 +16,20 @@ from urllib.parse import urlsplit
 
 import requests
 
-from .vm_bootstrap import VMError, VM_NAME, controller_session, ensure_vm, tool_path
+from .vm_bootstrap import VMError, VM_NAME, controller_session, ensure_vm, tool_path, course_home
 
 # Desktop can spend up to two 180-attempt loops finding a VirtualBox guest IP.
 VM_READY_TIMEOUT = 480
 
 
+def config_name(kind):
+    suffix = "conf" if sys.platform == "linux" else "ini"
+    return f"gns3_{kind}.{suffix}"
+
+
 def profile_dir():
+    if sys.platform == "linux":
+        return Path.home() / ".config/GNS3/2.2"
     return Path(os.environ["APPDATA"]) / "GNS3/2.2"
 
 
@@ -30,6 +40,8 @@ def create_setting(filename, content):
     with tempfile.TemporaryDirectory(dir=path.parent) as staging:
         tmp = Path(staging) / filename
         tmp.write_text(content, encoding="utf-8")
+        if os.name == "posix":
+            tmp.chmod(0o600)
         try:
             if os.name == "nt":
                 tmp.rename(path)  # On Windows this fails if the destination exists.
@@ -44,23 +56,25 @@ def fresh_gui():
     root = profile_dir()
     # Leave migration and machine-wide settings to GNS3.
     locations = [root, root.parent, Path.cwd()]
+    if sys.platform == "linux":
+        locations.append(Path("/etc/xdg/GNS3"))
     for key in ("PROGRAMDATA", "COMMON_APPDATA"):
         if os.environ.get(key):
             locations.append(Path(os.environ[key]) / "GNS3")
-    return not any((folder / "gns3_gui.ini").exists() for folder in locations)
+    return not any((folder / config_name("gui")).exists() for folder in locations)
 
 
 def initialize_server(binary):
     root = profile_dir()
-    if (root / "gns3_server.ini").exists() or not fresh_gui():
+    if (root / config_name("server")).exists() or not fresh_gui():
         return
-    if (root.parent / "gns3_server.ini").exists():
+    if (root.parent / config_name("server")).exists():
         raise VMError("发现旧版服务器配置，请先启动 Desktop 完成配置迁移")
     # Match Desktop's local authenticated server. Keep the password out of URLs and build state.
     content = (f"[Server]\npath = {binary}\nhost = 127.0.0.1\nport = 3080\n"
                f"protocol = http\nauto_start = True\nauth = True\nuser = admin\n"
                f"password = {secrets.token_hex(24)}\n")
-    if not create_setting("gns3_server.ini", content):
+    if not create_setting(config_name("server"), content):
         raise VMError("Desktop 配置已发生变化，请重新运行")
     return True
 
@@ -74,16 +88,16 @@ def _initial_gui(version, now):
 
 
 def initialize_gui(version):
-    if not fresh_gui() or not (profile_dir() / "gns3_server.ini").is_file():
+    if not fresh_gui() or not (profile_dir() / config_name("server")).is_file():
         return
-    if create_setting("gns3_gui.ini", _initial_gui(version, int(time.time()))):
+    if create_setting(config_name("gui"), _initial_gui(version, int(time.time()))):
         print("[Desktop] 已完成首次配置，可直接打开实验工程")
 
 
 def _defer_first_update():
     """A student may first open Desktop weeks after the initial build."""
     root = profile_dir()
-    path = root / "gns3_gui.ini"
+    path = root / config_name("gui")
     if not path.is_file() or (root / "gns3_gui.log").exists() or path.is_symlink():
         return
     try:
@@ -108,7 +122,7 @@ def _defer_first_update():
 
 
 def settings():
-    ini = profile_dir() / "gns3_server.ini"
+    ini = profile_dir() / config_name("server")
     config = configparser.ConfigParser(interpolation=None)
     try:
         config.read(ini, encoding="utf-8-sig")
@@ -128,7 +142,7 @@ def settings():
 
 def local_auth(server):
     """Only send Desktop credentials to the configured loopback API."""
-    if not (profile_dir() / "gns3_server.ini").is_file():
+    if not (profile_dir() / config_name("server")).is_file():
         return None
     try:
         endpoint, config = settings()
@@ -141,6 +155,11 @@ def local_auth(server):
 
 
 def executable(config):
+    if sys.platform == "linux":
+        binary = shutil.which(config.get("path") or "gns3server")
+        if not binary:
+            raise VMError("找不到 gns3server，请安装 GNS3 2.2 或通过 --server 指定已运行的控制器")
+        return Path(binary)
     path = Path(config.get("path", ""))
     if not path.is_file():
         path = tool_path("gns3server.exe", r"SOFTWARE\GNS3", "InstallDir", "GNS3")
@@ -151,6 +170,8 @@ def executable(config):
 
 def server_environment(binary):
     # Match the Windows Desktop launcher's bundled tool search path, for this child only.
+    if sys.platform == "linux":
+        return os.environ.copy()
     tools = [binary.parent / name for name in ("", "dynamips", "ubridge", "vpcs", "traceng")]
     env = os.environ.copy()
     env["PATH"] = os.pathsep.join([str(path) for path in tools if path.is_dir()] + [env.get("PATH", "")])
@@ -159,7 +180,7 @@ def server_environment(binary):
 
 def prepare_registered_vm(hypervisor, ova, *, before_gui=False):
     """Refresh the managed VM before Desktop starts its own VM discovery."""
-    profile = profile_dir() / "gns3_controller.ini"
+    profile = profile_dir() / config_name("controller")
     if not profile.is_file():
         return
     current = json.loads(profile.read_text(encoding="utf-8-sig")).get("gns3vm", {})
@@ -168,7 +189,7 @@ def prepare_registered_vm(hypervisor, ova, *, before_gui=False):
         return
     if hypervisor and engine != hypervisor:
         raise VMError("Desktop 已关联其他虚拟化平台，保留已有设置，请去掉 --hypervisor")
-    record = Path(os.environ["LOCALAPPDATA"]) / "GNS3Course/vms" / f"{engine}.json"
+    record = course_home() / "vms" / f"{engine}.json"
     if record.is_file():
         if before_gui:
             # Desktop 2.2 turns nested virtualization back on for a powered-off
@@ -219,12 +240,26 @@ def connect_vm(session, server, hypervisor, ova):
         wait_compute(session, server, VM_READY_TIMEOUT)
         return
 
+    if sys.platform == "linux" and not hypervisor and not ova:
+        if platform.machine().lower() not in ("x86_64", "amd64"):
+            raise VMError("课程镜像需要 x86-64 计算节点，请通过 --server 指定兼容控制器")
+        print("[Ubuntu] 使用本机 local 计算节点")
+        return "local"
     if current.get("vmname") and current["vmname"] != VM_NAME:
         raise VMError("Desktop 保留了未启用的 VM，请在首选项中确认并启用，已保留原设置")
     engine, address = ensure_vm(hypervisor, ova)
-    vms = api(session, server, f"/gns3vm/engines/{engine}/vms", timeout=45)
-    if sum(v["vmname"] == VM_NAME for v in vms) != 1:
-        raise VMError(f"Desktop 未唯一识别 {VM_NAME}，请在 {engine} 中登记该 VM 后重试")
+    def discover():
+        return api(session, server, f"/gns3vm/engines/{engine}/vms", timeout=45)
+
+    count = sum(v["vmname"] == VM_NAME for v in discover())
+    if engine == "vmware" and sys.platform == "win32":
+        from .vmware import check_inventory, register_vm
+        folder = course_home() / "vms/vmware"
+        check_inventory(folder / f"{VM_NAME}.vmx")
+        if not count:
+            count = register_vm(folder, discover)
+    if count != 1:
+        raise VMError(f"Desktop 在 {engine} 中找到 {count} 个 {VM_NAME}，请核对登记名称和路径")
     if api(session, server, "/gns3vm") != current:
         raise VMError("准备期间 Desktop 的 VM 设置发生变化，请重新运行")
     updated = dict(current, enable=True, engine=engine, vmname=VM_NAME, port=80,
@@ -245,7 +280,7 @@ def connect_vm(session, server, hypervisor, ova):
 
 
 @contextmanager
-def controller(needs_vm, hypervisor, ova, project_name):
+def controller(needs_vm, hypervisor, ova, project_name, *, topology=None):
     server, config = settings()
     process = None
     with controller_session(server) as session, tempfile.TemporaryDirectory() as folder:
@@ -268,7 +303,7 @@ def controller(needs_vm, hypervisor, ova, project_name):
                 process = subprocess.Popen([binary, "--local", "--pid", pidfile],
                                            env=server_environment(binary),
                                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                           stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+                                           stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 deadline = time.monotonic() + 180
                 while True:
                     if process.poll() is not None or time.monotonic() >= deadline:
@@ -284,10 +319,15 @@ def controller(needs_vm, hypervisor, ova, project_name):
             # /version can respond before the controller has connected to its own compute.
             wait_compute(session, server, 60, "local")
             if needs_vm:
-                connect_vm(session, server, hypervisor, ova)
+                target = connect_vm(session, server, hypervisor, ova)
+                if target == "local" and topology is not None and "archive_images" not in topology:
+                    for spec in [*topology["templates"].values(), *topology["nodes"]]:
+                        if spec.get("compute_id") == "vm":
+                            spec["compute_id"] = "local"
             yield server
             # The caller has verified the .gns3 file and its project ID.
-            initialize_gui(version["version"])
+            if project_name is not None:
+                initialize_gui(version["version"])
         except requests.RequestException as exc:
             raise VMError(f"Desktop 控制器连接失败: {exc}") from exc
         finally:
@@ -315,14 +355,31 @@ def project_file(project):
 
 def open_project(path, *, needs_vm=False):
     # Avoid spawning a second GUI that could take over another session.
-    tasklist = Path(os.environ["SystemRoot"]) / "System32/tasklist.exe"
-    result = subprocess.run([tasklist, "/FI", "IMAGENAME eq gns3.exe", "/FO", "CSV", "/NH"],
-                            capture_output=True, timeout=10)
-    if result.returncode or b'"gns3.exe"' in result.stdout.lower():
+    if sys.platform == "linux":
+        if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+            raise VMError("当前终端没有图形会话")
+        gui = shutil.which("gns3")
+        if not gui:
+            raise VMError("找不到 gns3，请安装 GNS3 Desktop")
+        pid_file = profile_dir() / "gns3_gui.pid"
+        running = False
+        if pid_file.is_file():
+            pid = pid_file.read_text().strip()
+            cmdline = Path("/proc") / pid / "cmdline"
+            if pid.isdecimal() and cmdline.is_file():
+                running = any(arg.endswith(b"/gns3") or arg == b"gns3"
+                              for arg in cmdline.read_bytes().split(bytes(1)))
+    else:
+        gui = executable(settings()[1]).with_name("gns3.exe")
+        tasklist = Path(os.environ["SystemRoot"]) / "System32/tasklist.exe"
+        result = subprocess.run([tasklist, "/FI", "IMAGENAME eq gns3.exe", "/FO", "CSV", "/NH"],
+                                capture_output=True, timeout=10)
+        running = result.returncode or b'"gns3.exe"' in result.stdout.lower()
+    if running:
         print("[Desktop] 请在已有 Desktop 窗口中打开上述工程文件")
         return
     if needs_vm:
         prepare_registered_vm(None, None, before_gui=True)
     _defer_first_update()
-    subprocess.Popen([executable(settings()[1]).with_name("gns3.exe"), path],
+    subprocess.Popen([gui, path], start_new_session=sys.platform == "linux",
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

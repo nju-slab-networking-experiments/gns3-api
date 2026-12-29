@@ -53,14 +53,19 @@ def fetch(path, digest, offline):
     return path
 
 
-def course_files(wheels, windows):
+def course_files(wheels, target):
+    windows = target == "windows-x64"
     files = ["README.md", "requirements.txt", "launch.py", "start.ps1" if windows else "start.sh"]
+    if windows:
+        files.extend(("tools/install_windows.ps1", "WINDOWS-QUICKSTART.md"))
+    if target.startswith("ubuntu-"):
+        files.append("tools/install_ubuntu.sh")
     for pattern in ("gns3_api/*.py", "gns3_api/course_templates.json", "gns3_api/initialize_vm_ssh.ps1",
                     "gns3project/lab1.gns3project", "topologies/lab1-start/topology.json", "topologies/lab1-start/configs/*.cfg"):
         files.extend(p.relative_to(ROOT).as_posix() for p in sorted(ROOT.glob(pattern)))
     for name in files:
         data = (ROOT / name).read_bytes()
-        if name == "start.sh":
+        if name.endswith(".sh"):
             data = data.replace(b"\r\n", b"\n")
         yield name, data
     for wheel in wheels:
@@ -84,7 +89,7 @@ def build(target, inputs, output, wheels, offline):
                 for item in source:
                     if item.isfile():
                         bundle.writestr("runtime/" + item.name, source.extractfile(item).read())
-                for name, data in course_files(wheels, windows):
+                for name, data in course_files(wheels, target):
                     bundle.writestr(name, data)
         else:
             with tarfile.open(temporary, "w:gz", compresslevel=4) as bundle:
@@ -92,9 +97,9 @@ def build(target, inputs, output, wheels, offline):
                     stream = source.extractfile(item) if item.isfile() else None
                     item.name = "runtime/" + item.name
                     bundle.addfile(item, stream)
-                for name, data in course_files(wheels, windows):
+                for name, data in course_files(wheels, target):
                     item = tarfile.TarInfo(name)
-                    item.mode = 0o755 if name == "start.sh" else 0o644
+                    item.mode = 0o755 if name.endswith(".sh") else 0o644
                     item.size = len(data)
                     bundle.addfile(item, BytesIO(data))
         os.replace(temporary, destination)

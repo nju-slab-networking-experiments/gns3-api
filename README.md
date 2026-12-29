@@ -24,7 +24,24 @@ Windows 默认使用 GNS3 Desktop 2.2 当前用户的默认配置。直接运行
 
 启动脚本也接受完整子命令，例如 `.\start.ps1 topology validate lab1-start`。首次准备 Docker 镜像需要系统 OpenSSH 客户端。打包版默认将 SSH 密钥和主机信任记录放在 Windows 的 `%LOCALAPPDATA%\GNS3Course\ssh` 或 Unix 的 `${XDG_DATA_HOME:-$HOME/.local/share}/GNS3Course/ssh` 下。显式传入 `--ssh` 或 `--ssh-config` 时使用自选的 SSH 连接设置。
 
-运行时包包含工具、Lab1 初始态 JSON 拓扑以及打包时存在的 `gns3project/lab1.gns3project`。Windows x64 可以使用下文的本地 VM 创建流程。Ubuntu 和 macOS 需要可访问的 GNS3 控制器及匹配的计算节点，可通过 `--server http://<控制器地址>/v2` 指定。课程 OVA 和 Docker 镜像目前使用 x86-64 架构。
+运行时包包含工具、Lab1 初始态 JSON 拓扑以及打包时存在的 `gns3project/lab1.gns3project`。Windows x64 可以使用下文的本地 VM 创建流程。Ubuntu x64 支持本地控制器。macOS 和 Ubuntu ARM64 建议使用兼容的远程控制器，可通过 `--server http://<控制器地址>/v2` 指定。课程 OVA 和 Docker 镜像目前使用 x86-64 架构。
+
+## Windows 分阶段运行
+
+在课程包根目录运行。以下命令可单独进入，不必逐条执行。
+
+| 阶段 | 命令 | 行为 |
+|---|---|---|
+| 软件检查 | `.\tools\install_windows.ps1 -Mode Check` | 只检查已安装的软件，不检查工程 |
+| 按需安装 | `.\tools\install_windows.ps1 -Mode Install` | 缺少软件时由管理员执行，自动下载缺失安装包，GNS3 向导需要交互 |
+| 校验输入 | `.\start.ps1 topology validate lab1` | 离线检查工程包 |
+| VM 准备 | `.\start.ps1 vm prepare` | 复用或创建 VM，登记并验证 Desktop 连接，不构建实验 |
+| 镜像准备 | `.\start.ps1 topology images lab1` | 按需准备 VM 和镜像，JSON 模式还会准备模板，可能创建临时探测工程 |
+| 导入或继续 | `.\start.ps1 lab1 --open-desktop` | 自动完成所需前置步骤，已有匹配工程直接复用。省略 --open-desktop 则只构建 |
+
+软件已经装好即可从最后一行开始。VM 和镜像步骤独立执行时，临时控制器退出会遵循 Desktop 的 VM 退出偏好，下次构建可能重新开机。需要指定平台时可加 `--hypervisor vmware` 或 `--hypervisor virtualbox`。显式指定 `--server` 可从已有控制器开始准备镜像或构建，不与自动打开 Desktop 同用。
+
+Windows VMware 首次导入后，如果 GNS3 未发现课程 VM，工具会通过 Workstation 打开已有 VMX 并等待登记，最长轮询约一分钟。保留该窗口，必要时确认弹窗。同名异路径不会自动替换。无需设置额外环境变量。使用源码时可把上述 start.ps1 换成 python -m gns3_api，最后一行请使用完整的 topology build lab1 --open-desktop。
 
 ## 从源码运行
 
@@ -54,6 +71,25 @@ python -m gns3_api --help
 | `python -m gns3_api template list` | 列出模板及其 `template_id`。 |
 
 `topology build` 以及 `project`、`template` 下的命令支持 `--server`。默认地址为 `http://127.0.0.1:3080/v2`，自定义地址也应包含 `/v2`。
+
+## Ubuntu x86-64
+
+桌面版 Ubuntu 使用普通用户运行。解压课程包后执行以下命令。软件安装独立于构建，默认只检查。
+
+```sh
+./tools/install_ubuntu.sh
+# 缺少软件时可选执行，使用已有 APT 软件源
+./tools/install_ubuntu.sh --install
+./start.sh topology validate lab1
+./start.sh lab1 --open-desktop
+```
+
+使用 GNS3 2.2.x Desktop 和 Server，确保 gns3、gns3server 在 PATH 内。安装器不会自动添加软件源、修改用户组或启动系统服务。若 APT 无兼容版本，请先配置相应软件源。请确认当前用户可用 uBridge、Wireshark，以及以下所选模式依赖。不要用 sudo 运行 start.sh。
+
+- 默认沿用 Desktop 已启用的 GNS3 VM。未启用时使用本机计算节点，JSON 里的 vm 仅在本次构建中映射到 local。Lab1 需要 Dynamips、可访问的本机 Docker 服务和 libvirt 默认 NAT 网络。本地 Docker 从缓存归档导入，无需给本机配置 SSH。
+- 如需独立 VirtualBox VM，运行 `./tools/install_ubuntu.sh --virtualbox` 检查依赖，再执行 `./start.sh lab1 --hypervisor virtualbox --open-desktop`。首次创建需要已有启用 DHCP 的 Host-only 网卡、硬件虚拟化及足够磁盘空间。已关联的 VMware VM 可由 Desktop 管理，Ubuntu 暂不自动创建 VMware VM。
+- 配置文件位于 `~/.config/GNS3/2.2/`，新配置仅在工程核验后跳过首次向导。默认镜像缓存为 `~/.cache/GNS3Course/`，课程 VM、OVA 和 SSH 文件使用 `~/.local/share/GNS3Course/`，支持 XDG 目录覆盖。
+- 无图形会话时省略 `--open-desktop`。显式 `--server` 直接调用已有服务，不自动创建 VM 或启动本机 Desktop，目标计算节点须匹配。再次运行同一命令会复用实验工程。
 
 ## Windows 本地创建课程 VM
 

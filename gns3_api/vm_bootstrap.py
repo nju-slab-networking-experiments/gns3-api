@@ -1,4 +1,4 @@
-"""Local, unprivileged Windows bootstrap for the course GNS3 appliance."""
+"""Local, unprivileged desktop bootstrap for the course GNS3 appliance."""
 
 from contextlib import contextmanager
 import ctypes
@@ -51,8 +51,8 @@ def controller_session(server, *, desktop_auth=True):
         local = host == "localhost"
     if local:
         session.trust_env = False
-    if (desktop_auth and sys.platform == "win32" and host in ("127.0.0.1", "localhost", "::1")
-            and urlsplit(server).path.rstrip("/") == "/v2" and os.environ.get("APPDATA")):
+    if (desktop_auth and sys.platform in ("win32", "linux") and host in ("127.0.0.1", "localhost", "::1")
+            and urlsplit(server).path.rstrip("/") == "/v2" and (sys.platform == "linux" or os.environ.get("APPDATA"))):
         from .desktop import local_auth
         session.auth = local_auth(server)
     return session
@@ -134,8 +134,21 @@ class CourseOVA:
             raise VMError(f"无法获取课程 OVA，请检查校园网连接或通过 --ova 指定本地文件。{exc}") from exc
 
 
+def course_home():
+    if sys.platform == "linux":
+        return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "GNS3Course"
+    return Path(os.environ.get("LOCALAPPDATA", Path.home())) / "GNS3Course"
+
+
 def vm_resources():
-    """Leave memory for Windows and avoid assigning all host CPUs to the VM."""
+    if sys.platform == "linux":
+        mem = {line.split(":")[0]: int(line.split()[1]) for line in Path("/proc/meminfo").read_text().splitlines()
+               if line.startswith(("MemTotal:", "MemAvailable:"))}
+        ram = min(6144, mem["MemTotal"] // 2048, mem["MemAvailable"] // 1024 - 1024)
+        if ram < 3072:
+            raise VMError("可用内存不足，无法创建课程 VM")
+        return max(1, min(4, (os.cpu_count() or 2) // 2)), ram // 512 * 512
+
     class MemoryStatus(ctypes.Structure):
         _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32),
                     ("total", ctypes.c_uint64), ("available", ctypes.c_uint64),
@@ -203,6 +216,16 @@ def wait_ready(driver, timeout=180):
 
 @contextmanager
 def _exclusive(root):
+    if sys.platform == "linux":
+        import fcntl
+        root.mkdir(parents=True, exist_ok=True)
+        with (root / "bootstrap.lock").open("a+b") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise VMError("另一个课程 VM 初始化正在进行") from exc
+            yield
+        return
     import msvcrt
 
     root.mkdir(parents=True, exist_ok=True)
@@ -223,11 +246,15 @@ def ensure_vm(hypervisor, ova):
     from .virtualbox import VirtualBox
     from .vmware import VMware
 
-    if sys.platform != "win32" or platform.machine().lower() not in ("amd64", "x86_64"):
-        raise VMError("自动创建课程 VM 需要 Windows x86-64，其他平台请通过 --server 指定 GNS3")
-    home = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "GNS3Course"
+    if sys.platform not in ("win32", "linux") or platform.machine().lower() not in ("amd64", "x86_64"):
+        raise VMError("自动创建课程 VM 需要 Windows 或 Ubuntu x86-64，其他平台请通过 --server 指定 GNS3")
+    home = course_home()
     root = home / "vms"
     backends = {"vmware": VMware, "virtualbox": VirtualBox}
+    if sys.platform == "linux":
+        if hypervisor == "vmware":
+            raise VMError("Ubuntu 暂不自动创建 VMware VM，请在 Desktop 中关联已有 VM")
+        backends = {"virtualbox": VirtualBox}
     with _exclusive(root):
         existing = [name for name in backends if (root / f"{name}.json").is_file()]
         choices = [hypervisor] if hypervisor else existing + [name for name in backends if name not in existing]
@@ -281,18 +308,19 @@ def ensure_vm(hypervisor, ova):
 
 
 @contextmanager
-def select_server(topology, server, hypervisor, ova, *, resource_url=DEFAULT_RESOURCE_URL, cache_dir=None):
+def select_server(topology, server, hypervisor, ova, *, resource_url=DEFAULT_RESOURCE_URL, cache_dir=None, prepare_only=False):
     if server is not None:
         if not server.strip() or hypervisor or ova:
             raise VMError("--server 不能为空，且与 --hypervisor、--ova 互斥")
         yield server
         return
-    if sys.platform != "win32":
+    if sys.platform not in ("win32", "linux"):
         if hypervisor or ova:
-            raise VMError("自动创建课程 VM 需要 Windows x86-64")
+            raise VMError("自动创建课程 VM 需要 Windows 或 Ubuntu x86-64")
         yield DEFAULT_SERVER
         return
     from .desktop import controller
+    project_name = None if prepare_only else topology["project"]["name"]
     if "archive_images" in topology:
         # Portable exports often label every node local. Desktop remaps VM devices at import.
         needs_vm = any(node.get("compute_id") == "vm" or node["node_type"] in {"docker", "qemu", "nat"}
@@ -300,7 +328,13 @@ def select_server(topology, server, hypervisor, ova, *, resource_url=DEFAULT_RES
     else:
         needs_vm = any((node.get("compute_id") or topology["templates"][node["template"]].get("compute_id")) == "vm"
                        for node in topology["nodes"])
+    if sys.platform == "linux":
+        with controller(needs_vm or bool(hypervisor or ova), hypervisor,
+                        ova or (CourseOVA(resource_url, cache_dir) if hypervisor else None),
+                        project_name, topology=topology) as local:
+            yield local
+        return
     if needs_vm and ova is None:
         ova = CourseOVA(resource_url, cache_dir)
-    with controller(needs_vm, hypervisor, ova, topology["project"]["name"]) as local:
+    with controller(needs_vm, hypervisor, ova, project_name) as local:
         yield local

@@ -2,6 +2,8 @@
 
 from pathlib import Path
 import re
+import sys
+import shutil
 import time
 
 from .vm_bootstrap import PlatformUnavailable, VMError, VM_NAME, run, tool_path
@@ -20,9 +22,14 @@ def _blocks(output):
 class VirtualBox:
     def __init__(self, folder):
         self.folder = folder
+        self.identity = VM_NAME
+        if sys.platform == "linux":
+            self.exe = shutil.which("VBoxManage")
+            if not self.exe:
+                raise PlatformUnavailable("未找到 VBoxManage，请安装 VirtualBox")
+            return
         self.exe = tool_path("VBoxManage.exe", r"SOFTWARE\Oracle\VirtualBox",
                              "InstallDir", r"Oracle\VirtualBox")
-        self.identity = VM_NAME
 
     def _info(self):
         text = run(self.exe, "showvminfo", self.identity, "--machinereadable")

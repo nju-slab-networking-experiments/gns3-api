@@ -7,12 +7,13 @@
 .EXAMPLE
 .\tools\install_windows.ps1 -Mode Prepare -Component GNS3 -SourceDir D:\packages
 .EXAMPLE
-.\tools\install_windows.ps1 -Mode Install -BaseUrl http://server/installers/windows
+.\tools\install_windows.ps1 -Mode Install
 .EXAMPLE
 .\tools\install_windows.ps1 -Mode Install -Component GNS3 -SourceDir D:\packages
 .NOTES
-GNS3 始终使用官方图形向导。请在 Tools 中保留 Npcap 和 Wireshark，并完成许可确认。
-2.2.54 向导内置 Npcap 1.78，新装 Wireshark 4.4.6 需要联网。脚本不单独获取这两个组件。
+默认从课程静态服务或厂商官方下载固定版本。四个安装包均优先从校园网获取，失败时尝试对应官方地址。
+GNS3 始终使用官方图形向导。请在 Tools 中保留 Npcap，取消勾选 Wireshark，并完成许可确认。
+脚本按需独立安装 Wireshark 4.4.6。Npcap 1.78 由 GNS3 2.2.54 向导交互安装。
 -Interactive 仅用于让其余安装程序也显示界面。
 Prepare 指定组件时即使已安装也会校验对应安装包。未指定组件时只准备缺项。
 Install 仅安装缺失项，不自动提权或重启。安装需要管理员权限。
@@ -21,7 +22,7 @@ Install 仅安装缺失项，不自动提权或重启。安装需要管理员权
 [CmdletBinding()]
 param(
     [ValidateSet('Check','Prepare','Install')][string]$Mode = 'Check',
-    [ValidateSet('GNS3','VirtualBox','VCRedist','OpenSSH')][string[]]$Component,
+    [ValidateSet('GNS3','VirtualBox','VCRedist','OpenSSH','Wireshark')][string[]]$Component,
     [string]$SourceDir,
     [uri]$BaseUrl,
     [string]$CacheDir = (Join-Path $env:LOCALAPPDATA 'GNS3Course\cache\installers'),
@@ -35,16 +36,29 @@ $ErrorActionPreference = 'Stop'
 $packages = [ordered]@{
     VCRedist = @{
         File = 'VC_redist.x64.exe'
+        MirrorUrl = 'http://172.29.7.84:11909/installers/windows/vcredist-14.52.37029/VC_redist.x64.exe'
+        OfficialUrl = 'https://download.visualstudio.microsoft.com/download/pr/78d061c5-9ef3-42ab-98ed-3309d1095dc4/9C02C9ED120F671B900E6B9471D890E3B2414117A7E53F4AE2E855466FA2B7C9/VC_redist.x64.exe'
         Hash = '9C02C9ED120F671B900E6B9471D890E3B2414117A7E53F4AE2E855466FA2B7C9'
         Switches = '/install /quiet /norestart'
     }
     VirtualBox = @{
         File = 'VirtualBox-7.2.22-175245-Win.exe'
+        OfficialUrl = 'https://download.virtualbox.org/virtualbox/7.2.22/VirtualBox-7.2.22-175245-Win.exe'
         Hash = 'AFD0FF1656CBE04ED88CE619594AE021419D97CCE89FA9BDC443E9A963F1713F'
+        MirrorUrl = 'http://172.29.7.84:11909/installers/windows/virtualbox-7.2.22/VirtualBox-7.2.22-175245-Win.exe'
         Switches = '--silent -msiparams REBOOT=ReallySuppress'
+    }
+    Wireshark = @{
+        File = 'Wireshark-4.4.6-x64.exe'
+        OfficialUrl = 'https://2.na.dl.wireshark.org/win64/all-versions/Wireshark-4.4.6-x64.exe'
+        MirrorUrl = 'http://172.29.7.84:11909/installers/windows/wireshark-4.4.6/Wireshark-4.4.6-x64.exe'
+        Hash = 'd1925b045300c34ea8082b7ec0d79aeae31edf01eb9fdd9b69e069ece785ca93'
+        Switches = '/S'
     }
     GNS3 = @{
         File = 'GNS3-2.2.54-all-in-one.exe'
+        MirrorUrl = 'http://172.29.7.84:11909/installers/windows/gns3-2.2.54/GNS3-2.2.54-all-in-one.exe'
+        OfficialUrl = 'https://github.com/GNS3/gns3-gui/releases/download/v2.2.54/GNS3-2.2.54-all-in-one.exe'
         Hash = '99F365FEC79627BFB4FF77F3C15878F23C1300447A9741B1BAD05FBC99E5DB61'
         Wizard = $true
     }
@@ -139,6 +153,7 @@ function Get-CoursePlan($Inventory) {
         }
     }
     if ($wanted -contains 'VirtualBox' -and !$Inventory.VirtualBox) { $wanted += 'VCRedist' }
+    if ($wanted -contains 'GNS3') { $wanted += 'Wireshark' }
     foreach ($name in @($packages.Keys) + 'OpenSSH') {
         if ($name -notin $wanted) { continue }
         if ($name -eq 'GNS3' -and $Inventory.GNS3Issue -and $Mode -ne 'Prepare') {
@@ -146,9 +161,9 @@ function Get-CoursePlan($Inventory) {
         }
         $present = $Inventory[$name] -and ($name -ne 'OpenSSH' -or $Inventory.Keygen)
         if ($name -eq 'GNS3') {
-            $missing = @(Get-MissingGnsComponents $Inventory)
+            $missing = @(Get-MissingGnsComponents $Inventory | Where-Object { $_ -ne "Wireshark" })
             if ($missing.Count) { Write-Host "[缺失] $($missing -join ', ')" }
-            else { Write-Host "[OK] GNS3、Wireshark、Npcap" }
+            else { Write-Host "[OK] GNS3、Npcap" }
             if ($missing.Count -or ($Mode -eq 'Prepare' -and $Component -contains 'GNS3')) { $name }
             continue
         }
@@ -188,21 +203,34 @@ function Get-CourseInstaller($Package) {
         Assert-CourseInstaller $path $Package
         return (Get-Item -LiteralPath $path).FullName
     }
-    if (!$BaseUrl) { throw "缺少 $file，请指定 -SourceDir 或 -BaseUrl 安装包目录。" }
-    if (!$BaseUrl.IsAbsoluteUri -or $BaseUrl.Scheme -notin 'http','https' -or
-        $BaseUrl.UserInfo -or $BaseUrl.Query -or $BaseUrl.Fragment) { throw '请提供 HTTP(S) 安装包目录地址' }
-    $url = $BaseUrl.AbsoluteUri.TrimEnd('/') + '/' + $file
+    if ($BaseUrl) {
+        if (!$BaseUrl.IsAbsoluteUri -or $BaseUrl.Scheme -notin 'http','https' -or
+            $BaseUrl.UserInfo -or $BaseUrl.Query -or $BaseUrl.Fragment) { throw '请提供 HTTP(S) 安装包目录地址' }
+        $urls = @($BaseUrl.AbsoluteUri.TrimEnd('/') + '/' + $file)
+    } elseif ($Package.MirrorUrl) {
+        $urls = @($Package.MirrorUrl, $Package.OfficialUrl)
+    } else {
+        $urls = @($Package.OfficialUrl)
+    }
     New-Item -ItemType Directory -Force -Path $CacheDir | Out-Null
-    $tempFile = "$path.$([guid]::NewGuid()).part"
-    try {
-        Write-Host "[下载] $url"
-        $ProgressPreference = 'SilentlyContinue'
-        Invoke-WebRequest -UseBasicParsing -Uri $url -MaximumRedirection 0 -TimeoutSec 900 -OutFile $tempFile
-        Assert-CourseInstaller $tempFile $Package
-        [IO.File]::Move($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($tempFile),
-                        $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path))
-    } finally {
-        if (Test-Path -LiteralPath $tempFile) { Remove-Item -LiteralPath $tempFile }
+    for ($index = 0; $index -lt $urls.Count; $index++) {
+        $url = $urls[$index]
+        $tempFile = "$path.$([guid]::NewGuid()).part"
+        try {
+            Write-Host "[下载] $url"
+            $ProgressPreference = 'SilentlyContinue'
+            $redirects = if ($url -eq $Package.OfficialUrl) { 5 } else { 0 }
+            Invoke-WebRequest -UseBasicParsing -Uri $url -MaximumRedirection $redirects -TimeoutSec 900 -OutFile $tempFile
+            Assert-CourseInstaller $tempFile $Package
+            [IO.File]::Move($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($tempFile),
+                            $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path))
+            break
+        } catch {
+            if ($index -eq $urls.Count - 1) { throw }
+            Write-Warning "校园网安装包下载或校验失败，尝试对应官方地址。$($_.Exception.Message)"
+        } finally {
+            if (Test-Path -LiteralPath $tempFile) { Remove-Item -LiteralPath $tempFile }
+        }
     }
     return (Get-Item -LiteralPath $path).FullName
 }
@@ -216,8 +244,8 @@ function Invoke-CourseInstaller($Path,$Package) {
     Assert-CourseInstaller $Path $Package
     $params = @{ FilePath=$Path; Wait=$true; PassThru=$true }
     if ($Package.Wizard) {
-        Write-Host '[GNS3] 请在安装向导中选择 GNS3 Desktop，并在 Tools 中保留 Wireshark 和 Npcap，完成各组件的许可确认。'
-        Write-Host '[GNS3] 安装包内置 Npcap 1.78。向导需联网下载 Wireshark 4.4.6，下载失败请检查网络并重试。'
+        Write-Host '[GNS3] 请在向导中保留 GNS3 Desktop 和 Tools 下的 Npcap，取消勾选 Wireshark。'
+        Write-Host '[GNS3] Wireshark 已由脚本准备，取消勾选可避免向导重复联网下载。请在 Npcap 向导中自行确认。'
         Write-Host '[GNS3] 完成时请取消勾选 Start GNS3，以便立即复查。'
         # -Wait also waits for the browser spawned by the finish page.
         $wizard = Start-Process -FilePath $Path -PassThru
@@ -228,7 +256,7 @@ function Invoke-CourseInstaller($Path,$Package) {
         } finally {
             $wizard.Dispose()
         }
-    } elseif (!$Interactive) { $params.ArgumentList = $Package.Switches }
+    } elseif (!$Interactive -or $Package.File -like "Wireshark-*") { $params.ArgumentList = $Package.Switches }
     return (Start-Process @params).ExitCode
 }
 
@@ -256,7 +284,8 @@ function Invoke-CourseSetup {
             $inventory = Get-CourseSoftware
             if ($name -eq 'GNS3' -and $inventory.GNS3Issue) { throw $inventory.GNS3Issue }
             if ($name -eq 'GNS3') {
-                if (!(Get-MissingGnsComponents $inventory)) { continue }
+                if (!$inventory.Wireshark) { throw 'Wireshark 尚未就绪，已停止启动 GNS3 向导。' }
+                if ($inventory.GNS3 -and $inventory.Npcap) { continue }
                 if ($inventory.GNS3) { Write-Warning '已有 GNS3，向导可能提示重新安装。请确认保留现有配置。' }
             } elseif ($inventory[$name]) { continue }
             Write-Host "[安装] $name"

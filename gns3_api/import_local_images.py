@@ -251,6 +251,11 @@ def pending_archives(archives, installed):
 
 def ssh_command(args, compute):
     host = compute["host"]
+    if (sys.platform == "linux" and compute.get("compute_id") == "local"
+            and host in (None, "", "localhost", "127.0.0.1", "::1", "0.0.0.0")
+            and urlsplit(args.server).hostname in ("localhost", "127.0.0.1", "::1")
+            and not args.ssh and not args.ssh_config):
+        return []  # Empty transport means the controller's local Docker daemon.
     if host in (None, "", "localhost", "127.0.0.1", "::1"):
         host = urlsplit(args.server).hostname
     target = args.ssh or f"gns3@{host}"
@@ -300,6 +305,13 @@ def _ssh_initializer_command(command):
 
 def ensure_docker_ssh(command):
     """Check SSH before downloading archives and recover only first-use authentication failures."""
+    if command == []:
+        try:
+            subprocess.run(["docker", "--host", "unix:///var/run/docker.sock", "image", "ls", "--quiet"],
+                           check=True, stdout=subprocess.DEVNULL, timeout=30)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ValueError("请检查 Docker 服务及当前用户对本机 Docker 的权限") from exc
+        return
     probe = [*command[:-1], "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
              command[-1], "docker image ls --quiet"]
     result = subprocess.run(probe, stdin=subprocess.DEVNULL, capture_output=True,
@@ -366,9 +378,16 @@ def _initialize_posix_ssh(command):
                            interactive[-1], install_key], check=False)
 
 
+def docker_command(ssh, *args):
+    if ssh == []:
+        return ["docker", "--host", "unix:///var/run/docker.sock", "image", *args]
+    import shlex
+    return [*ssh, shlex.join(["docker", "image", *args])]
+
+
 def docker_ids(ssh, api, required):
     result = subprocess.run(
-        [*ssh, 'docker image ls --no-trunc --format "{{.Repository}}:{{.Tag}} {{.ID}}"'],
+        docker_command(ssh, "ls", "--no-trunc", "--format", "{{.Repository}}:{{.Tag}} {{.ID}}"),
         check=True, capture_output=True, text=True, timeout=60,
     )
     installed = dict(line.split() for line in result.stdout.splitlines() if line.strip())
@@ -445,7 +464,7 @@ def install_images(api, ssh, specs, files, archives):
     for path in to_load:
         print(f"[load] {path}", flush=True)
         with path.open("rb") as stream:
-            subprocess.run([*ssh, "docker image load"], stdin=stream, check=True, timeout=1800)
+            subprocess.run(docker_command(ssh, "load"), stdin=stream, check=True, timeout=1800)
     if to_load and pending_archives(archives, docker_ids(ssh, api, required)):
         raise ValueError("加载后目标 compute 仍缺少 Docker 镜像")
     return to_upload, to_load

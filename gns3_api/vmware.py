@@ -5,9 +5,49 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
+import time
 from uuid import uuid4
 
 from .vm_bootstrap import PlatformUnavailable, VMError, VM_NAME, run, tool_path
+
+
+def check_inventory(vmx):
+    """Never associate a same-named Workstation entry pointing at another VM."""
+    inventory = Path(os.environ["APPDATA"]) / "VMware/inventory.vmls"
+    if not inventory.is_file():
+        return
+    entries = {}
+    for number, key, value in re.findall(
+            r'(?im)^vmlist(\d+)\.(config|displayname)\s*=\s*"([^"]*)"',
+            inventory.read_text(encoding="utf-8-sig", errors="replace")):
+        entries.setdefault(number, {})[key.lower()] = value
+    for entry in entries.values():
+        if entry.get("displayname") == VM_NAME and entry.get("config"):
+            other = Path(entry["config"])
+            if other.is_file() and other.resolve() != vmx.resolve():
+                raise VMError(f"VMware 库中已存在同名的其他虚拟机：{other}。请先核对，未更改登记。")
+
+
+def register_vm(folder, discover):
+    """Ask Workstation to open the already running VMX and wait for GNS3 discovery."""
+    driver = VMware(folder)
+    if not driver.running() or driver._settings().get("displayname") != VM_NAME:
+        raise VMError(f"请核对课程 VM 名称及运行状态：{driver.vmx}")
+    app = driver.vmrun.with_name("vmware.exe")
+    if not app.is_file():
+        raise VMError(f"找不到 Workstation，请手动打开 {driver.vmx} 并重试")
+    print(f"[VM] 正在用 VMware Workstation 登记 {driver.vmx}，如有提示请确认打开。", flush=True)
+    subprocess.Popen([app, driver.vmx], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        time.sleep(2)
+        count = sum(row["vmname"] == VM_NAME for row in discover())
+        if count:
+            check_inventory(driver.vmx)
+            return count
+    raise VMError(f"等待 VMware 登记超时。请在 Workstation 中打开 {driver.vmx} 后重试，无需重新导入。")
 
 
 class VMware:
@@ -32,6 +72,7 @@ class VMware:
         temporary.replace(self.vmx)
 
     def create(self, image, cpus, memory):
+        check_inventory(self.vmx)
         ovf = self.vmrun.parent / "OVFTool" / "ovftool.exe"
         if not ovf.is_file():
             ovf = shutil.which("ovftool.exe")

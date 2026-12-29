@@ -821,7 +821,7 @@ def build_topology(
         target = Path(state_path).resolve()
         if target == topology_file or target.suffix.lower() == ".gns3project" or target.is_dir() or target.parent.is_file():
             raise TopologyError("状态文件不能覆盖拓扑源文件或工程包，且必须是有效文件路径")
-    desktop = server is None and sys.platform == "win32"
+    desktop = server is None and sys.platform in ("win32", "linux")
     if resource_url is None and (hypervisor or ova):
         resource_url = DEFAULT_RESOURCE_URL
     with select_server(topology, server, hypervisor, ova, resource_url=resource_url or DEFAULT_RESOURCE_URL,
@@ -836,6 +836,25 @@ def build_topology(
         return state
 
 
+def prepare_images(topology_path, *, server=None, hypervisor=None, ova=None,
+                   resource_url=DEFAULT_RESOURCE_URL, cache_dir=None, ssh=None, ssh_config=None):
+    _, topology = load_topology(topology_path)
+    with select_server(topology, server, hypervisor, ova, resource_url=resource_url,
+                       cache_dir=cache_dir, prepare_only=True) as target:
+        _prepare_images(topology, target, resource_url, cache_dir, ssh, ssh_config)
+
+
+def _prepare_images(topology, server, resource_url, cache_dir, ssh, ssh_config):
+    if resource_url is not None:
+        if cache_dir is None:
+            cache_root = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME")
+            cache_dir = (Path(cache_root) if cache_root else Path.home() / ".cache") / "GNS3Course" / "cache"
+        try:
+            prepare_resources(topology, server, resource_url, cache_dir, ssh, ssh_config)
+        except (ValueError, OSError, requests.RequestException, subprocess.SubprocessError, tarfile.TarError) as exc:
+            raise TopologyError(f"实验镜像准备失败: {exc}") from exc
+
+
 def _build_project(client, server, topology_file, topology, state_path, apply_config,
                    resource_url, cache_dir, ssh, ssh_config):
     is_archive = "archive_images" in topology
@@ -848,14 +867,7 @@ def _build_project(client, server, topology_file, topology, state_path, apply_co
     existing = _reuse_project(client, topology, topology_file, runtime_path, server)
     if existing is not None:
         return existing
-    if resource_url is not None:
-        if cache_dir is None:
-            cache_root = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME")
-            cache_dir = (Path(cache_root) if cache_root else Path.home() / ".cache") / "GNS3Course" / "cache"
-        try:
-            prepare_resources(topology, server, resource_url, cache_dir, ssh, ssh_config)
-        except (ValueError, OSError, requests.RequestException, subprocess.SubprocessError, tarfile.TarError) as exc:
-            raise TopologyError(f"实验镜像准备失败: {exc}") from exc
+    _prepare_images(topology, server, resource_url, cache_dir, ssh, ssh_config)
     if is_archive:
         project_id, nodes_by_name, links = _import_archive(client, topology_file, topology)
     else:
